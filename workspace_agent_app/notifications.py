@@ -83,13 +83,25 @@ async def answer_question(
     token, never the workspace's platform token, so the ledger names a person.
 
     Only the question id comes from the browser. ``run_id`` and ``workspace``
-    are read here, with the platform token, from the pending list. The body
+    are read here, with the platform token, from the question list (and the run, for older rows with no workspace snapshot). The body
     field is ``answer``, not ``text`` (the one seam where the names differ)."""
     async with httpx.AsyncClient() as client:
-        pending = await fetch_human_questions(client, base, token, status="pending")
-        row = next((q for q in pending if q.get("id") == question_id), None)
-        workspace = (row or {}).get("workspace_slug")
-        if not row or not workspace:
+        # Any status, so a retry after a committed-but-lost answer still reaches
+        # the platform's own already_resolved/by_you handling.
+        rows = await fetch_human_questions(client, base, token, status="all")
+        row = next((q for q in rows if q.get("id") == question_id), None)
+        if not row:
+            raise AnswerRefused(404, "not found")
+        workspace = row.get("workspace_slug")
+        if not workspace:
+            # Older rows carry no workspace snapshot; the run's own workspace is
+            # what the platform's authorization falls back to.
+            try:
+                run = await ap_client.get_json(client, base, token, f"/api/runs/{row.get('run_id')}")
+            except (ap_client.APError, httpx.HTTPError):
+                run = None
+            workspace = (run or {}).get("workspace") if isinstance(run, dict) else None
+        if not workspace:
             raise AnswerRefused(404, "not found")
         try:
             resp = await client.post(
