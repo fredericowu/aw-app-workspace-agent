@@ -32,9 +32,11 @@ platform API, so handing it to an iframe would be handing it to the browser.
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Callable
 
+import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -64,6 +66,9 @@ def _viewer_token(request: Request) -> str:
     if auth.lower().startswith("bearer "):
         return auth[7:].strip()
     return request.cookies.get(IDENTITY_COOKIE, "")
+
+
+log = logging.getLogger("aw_apps.workspace_agent.routes")
 
 
 class NewSession(BaseModel):
@@ -116,7 +121,25 @@ def build_routes(
         # round-trip: the Sessions view is one keystroke from the landing
         # view, and an empty rail that fills in a moment later reads as
         # "you have no sessions".
-        rail = await guarded(sessions_mod.build_rail(base, token, st))
+        # The rail is the slowest call (/api/sessions is ~7s for 100 rows) and
+        # the least essential: if it fails the fleet and System tabs must
+        # still load, so it degrades to an empty rail instead of 502ing the
+        # whole first paint. ``degraded`` tells the frontend it is not "no
+        # sessions".
+        try:
+            rail = await sessions_mod.build_rail(base, token, st)
+        except ap_client.APError as exc:
+            log.warning("bootstrap: session rail unavailable (%s)", type(exc).__name__)
+            rail = {"sessions": [], "flagged_runs": []}
+            data["degraded"] = ["sessions"]
+            # Only the session list failed, perhaps: the runs sweep is a
+            # separate call and carries the System tab's flow escalations.
+            try:
+                async with httpx.AsyncClient() as client:
+                    sweep = await sessions_mod.fetch_sweep(client, base, token)
+                rail["flagged_runs"] = sessions_mod.flagged_runs(sweep)
+            except ap_client.APError:
+                pass
         data["sessions"] = rail["sessions"]
         data["stats"]["sessions_open"] = sum(1 for s in rail["sessions"] if s["state"] == "open")
         # Same reasoning for System: the bell/badge count has to be real on

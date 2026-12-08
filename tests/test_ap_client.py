@@ -273,3 +273,13 @@ def test_shape_models_marks_which_providers_leave_a_resumable_session():
     }
     # The label still falls back to the slug, as before.
     assert models["echo"]["label"] == "echo"
+
+
+@pytest.mark.asyncio
+async def test_timeout_message_names_the_exception_instead_of_going_blank():
+    def handler(request):
+        raise httpx.ReadTimeout("")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(ap_client.APError, match="ReadTimeout"):
+            await ap_client._get(client, "http://ap", "tok", "/api/sessions")

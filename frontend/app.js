@@ -663,12 +663,15 @@ function renderChannels() {
   };
 
   if (!list.length) {
-    const title = S.sessionQ ? 'No match'
+    const title = S.sessionsDegraded ? 'Sessions unavailable'
+      : S.sessionQ ? 'No match'
       : S.scope === 'archived' ? 'Nothing archived'
         : S.scope === 'agent' ? 'Nothing dispatched'
           : S.scope === 'user' ? 'You have not started one yet'
             : 'No sessions yet';
-    const why = S.sessionQ
+    const why = S.sessionsDegraded
+      ? 'The session list timed out while loading. It retries automatically; your sessions are not gone.'
+      : S.sessionQ
       ? `Nothing ${S.scope === 'all' ? 'in any session' : `${SCOPE_NOUN[S.scope]}`} mentions “${esc(S.sessionQ)}”.`
       : S.scope === 'agent'
         ? 'Sessions one agent opens on another land here. Nothing has been dispatched yet.'
@@ -1657,6 +1660,9 @@ function cmdSources() {
   S.notifs.filter((n) => n.state === 'open').forEach((n) => items.push({
     kind: 'system', glyph: NOTE_ICON[n.kind], h: 32,
     main: n.title, sub: `${n.from_agent} · ${n.kind === 'question' ? 'needs an answer' : 'needs a human'}`,
+    // Searchable only, never rendered: the notice id (so a pasted id or its
+    // prefix finds it) and the question text. ids are "hq:<id>"/"esc:<id>".
+    find: `${n.id} ${String(n.id).replace(/^[a-z]+:/, '')} ${n.body || ''}`,
     run: () => { S.sysFilter = 'all'; setView('system'); },
   }));
   return items;
@@ -1677,13 +1683,13 @@ function renderCmd() {
   const q = $('#cmdInput').value.trim().toLowerCase();
   const all = cmdSources();
   S.cmdItems = (q
-    ? all.filter((i) => `${i.main} ${i.sub} ${i.kind}`.toLowerCase().includes(q))
+    ? all.filter((i) => `${i.main} ${i.sub} ${i.kind} ${i.find || ''}`.toLowerCase().includes(q))
     : all).slice(0, 40);
   if (S.cmdSel >= S.cmdItems.length) S.cmdSel = 0;
 
   if (!S.cmdItems.length) {
     $('#cmdList').innerHTML = `<div class="cmd-none">Nothing matches “${esc(q)}”.<br>
-      Try an agent name, a session title, or “new”.</div>`;
+      Try an agent name, a session title, a question id or text, or “new”.</div>`;
     return;
   }
   const order = ['action', 'agent', 'session', 'system'];
@@ -1796,6 +1802,7 @@ async function refreshRail() {
   let r;
   try { r = await api(`sessions${full ? '?full=1' : ''}`); } catch { return; }
 
+  S.sessionsDegraded = false;
   const mine = new Map(S.sessions.map((s) => [s.id, s]));
   const merged = r.sessions.map((fresh) => {
     const cur = mine.get(fresh.id);
@@ -2071,6 +2078,7 @@ async function boot() {
   S.squads = data.squads;
   S.agents = data.agents;
   S.sessions = data.sessions;
+  S.sessionsDegraded = (data.degraded || []).includes('sessions');
   S.notifs = data.notifications;
   S.stats = data.stats;
   S.ticker = data.ticker;

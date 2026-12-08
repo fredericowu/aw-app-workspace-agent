@@ -114,6 +114,12 @@ class APUnknownOutcome(APError):
     The platform may have accepted it, so it must not be blindly re-sent."""
 
 
+def _why(exc: Exception) -> str:
+    """A timeout stringifies to "", leaving a bare "could not reach"; name the
+    exception class so a slow upstream is distinguishable from a dead one."""
+    return str(exc) or type(exc).__name__
+
+
 def _auth(token: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
 
@@ -139,7 +145,7 @@ async def _get(client: httpx.AsyncClient, base: str, token: str, path: str, **pa
             timeout=15.0,
         )
     except httpx.HTTPError as exc:
-        raise APError(f"could not reach the Agents Platform: {exc}") from exc
+        raise APError(f"could not reach the Agents Platform: {_why(exc)}") from exc
     _check(resp)
     return resp.json()
 
@@ -163,7 +169,7 @@ async def _write(
     except httpx.HTTPError as exc:
         # A timeout or dropped connection AFTER the request left means the
         # platform may well have created the run: the outcome is unknown.
-        raise APUnknownOutcome(f"could not reach the Agents Platform: {exc}") from exc
+        raise APUnknownOutcome(f"could not reach the Agents Platform: {_why(exc)}") from exc
     if resp.status_code in (400, 404, 409, 429):
         # The platform's own refusals carry a reason the user needs to read
         # verbatim: an unknown agent slug (404), a QA dedup or budget
