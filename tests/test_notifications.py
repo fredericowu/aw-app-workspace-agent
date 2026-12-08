@@ -357,3 +357,20 @@ def test_reply_surfaces_a_platform_outage_as_502(monkeypatch):
         "/api/notifications/hq:t/reply", json={"text": "x"}, headers={"Authorization": "Bearer t"}
     )
     assert r.status_code == 502
+
+
+@pytest.mark.parametrize("answer", ["transport", 500, "notjson"])
+def test_answer_upstream_failures_are_apierrors(monkeypatch, answer):
+    def handler(request):
+        if request.url.path == "/api/human-questions":
+            return httpx.Response(200, json=[_pending()])
+        if answer == "transport":
+            raise httpx.ConnectError("down")
+        if answer == "notjson":
+            return httpx.Response(200, content=b"<html>")
+        return httpx.Response(answer, json={"detail": "x"})
+
+    _PatchedClient.handler = staticmethod(handler)
+    monkeypatch.setattr(httpx, "AsyncClient", _PatchedClient)
+    with pytest.raises(ap_client.APError):
+        asyncio.run(notes.answer_question("http://ap", "p", "q1", "yes", "v"))
