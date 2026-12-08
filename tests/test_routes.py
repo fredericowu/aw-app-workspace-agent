@@ -327,3 +327,27 @@ def test_frontend_is_served_at_the_subapp_root():
     assert resp.status_code == 200
     assert "text/html" in resp.headers["content-type"]
     assert "Command Center" in resp.text
+
+
+def test_bootstrap_degrades_the_rail_instead_of_502ing_the_whole_page(monkeypatch):
+    """/api/sessions is the slowest upstream call; when it times out the fleet
+    and System tabs (where agent questions are answered) must still load."""
+
+    async def fake_fetch_bootstrap(base, token):
+        return {"agents": [], "squads": [], "models": {}, "stats": {"agents": 0}}
+
+    async def slow_rail(base, token, store):
+        raise ap_client.APError("could not reach the Agents Platform: ReadTimeout")
+
+    monkeypatch.setattr(ap_client, "fetch_bootstrap", fake_fetch_bootstrap)
+    monkeypatch.setattr(sessions_mod, "build_rail", slow_rail)
+    _stub_notifications(monkeypatch, notes=[{
+        "id": "hq:b3f07ffb0f194957b6e600be525fb84b", "state": "open",
+        "severity": "action", "at": 1,
+    }])
+    resp = TestClient(build_routes(lambda: ("http://ap", "tok"))).get("/api/bootstrap")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["degraded"] == ["sessions"]
+    assert body["sessions"] == []
+    assert [n["id"] for n in body["notifications"]] == ["hq:b3f07ffb0f194957b6e600be525fb84b"]

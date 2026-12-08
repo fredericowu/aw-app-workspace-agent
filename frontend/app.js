@@ -1657,6 +1657,9 @@ function cmdSources() {
   S.notifs.filter((n) => n.state === 'open').forEach((n) => items.push({
     kind: 'system', glyph: NOTE_ICON[n.kind], h: 32,
     main: n.title, sub: `${n.from_agent} · ${n.kind === 'question' ? 'needs an answer' : 'needs a human'}`,
+    // Searchable only, never rendered: the notice id (so a pasted id or its
+    // prefix finds it) and the question text. ids are "hq:<id>"/"esc:<id>".
+    find: `${n.id} ${String(n.id).replace(/^[a-z]+:/, '')} ${n.body || ''}`,
     run: () => { S.sysFilter = 'all'; setView('system'); },
   }));
   return items;
@@ -1677,13 +1680,13 @@ function renderCmd() {
   const q = $('#cmdInput').value.trim().toLowerCase();
   const all = cmdSources();
   S.cmdItems = (q
-    ? all.filter((i) => `${i.main} ${i.sub} ${i.kind}`.toLowerCase().includes(q))
+    ? all.filter((i) => `${i.main} ${i.sub} ${i.kind} ${i.find || ''}`.toLowerCase().includes(q))
     : all).slice(0, 40);
   if (S.cmdSel >= S.cmdItems.length) S.cmdSel = 0;
 
   if (!S.cmdItems.length) {
     $('#cmdList').innerHTML = `<div class="cmd-none">Nothing matches “${esc(q)}”.<br>
-      Try an agent name, a session title, or “new”.</div>`;
+      Try an agent name, a session title, a question id or text, or “new”.</div>`;
     return;
   }
   const order = ['action', 'agent', 'session', 'system'];
