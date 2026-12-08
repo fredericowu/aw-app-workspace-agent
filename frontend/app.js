@@ -1274,7 +1274,7 @@ function updateBadges() {
 }
 
 /** An answered agent question: lives in the Replied tab, never in the lists. */
-function isReplied(n) { return n.kind === 'question' && n.state === 'resolved'; }
+function isReplied(n) { return n.kind === 'question' && n.status === 'answered'; }
 
 function repliedMatches(n, q) {
   const a = n.answered || {};
@@ -1454,6 +1454,7 @@ async function replyTo(id, text) {
   }
   n.replies.push({ role: 'user', text: value, at: Date.now() / 1000 });
   n.state = 'resolved';
+  n.status = 'answered';
   n.answered = { at: Date.now() / 1000, via: 'workspace-agent', by: null };
   toast(`Answer sent — ${agentBy(n.from_agent)?.name ?? n.from_agent} is resuming`, 'ok');
   renderSystem();

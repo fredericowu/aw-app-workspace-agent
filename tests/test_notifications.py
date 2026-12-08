@@ -118,12 +118,34 @@ def test_shape_escalation_falls_back_when_there_is_no_prompt():
     assert n["body"] == "A flow run needs a human decision." and n["from_agent"] == "unknown"
 
 
-def test_build_questions_is_one_call_and_never_touches_the_runs_sweep(intercept):
-    calls = intercept({"/api/human-questions": [question(), question(id="q2", token="t2")]})
+def by_status(rows):
+    """Fake /api/human-questions honouring the status and limit params."""
+
+    def handler(request):
+        q = dict(request.url.params)
+        out = [r for r in rows if q.get("status") in (None, "all", r.get("status", "pending"))]
+        return out[: int(q.get("limit", 100))]
+
+    return handler
+
+
+def test_build_questions_never_touches_the_runs_sweep(intercept):
+    calls = intercept({"/api/human-questions": by_status([question(), question(id="q2", token="t2")])})
     out = asyncio.run(notes.build_questions("http://ap", "tok"))
     assert sorted(n["id"] for n in out["notifications"]) == ["hq:q1", "hq:q2"]
-    assert [c[1] for c in calls] == ["/api/human-questions"]
-    assert "status=all" in calls[0][2]
+    assert [c[1] for c in calls] == ["/api/human-questions"] * 2
+    assert "status=pending" in calls[0][2] and "status=answered" in calls[1][2]
+
+
+def test_old_answer_survives_newer_pending_and_superseded_is_not_listed(intercept):
+    rows = [question(id=f"p{i}") for i in range(150)]
+    rows.append(question(id="old", status="answered", answer="a", answered_at="2026-01-01T00:00:00"))
+    rows.append(question(id="sup", status="superseded"))
+    intercept({"/api/human-questions": by_status(rows)})
+    out = asyncio.run(notes.build_questions("http://ap", "tok"))
+    ids = {n["id"] for n in out["notifications"]}
+    assert "hq:old" in ids and "hq:sup" not in ids
+    assert [n["status"] for n in out["notifications"] if n["id"] == "hq:old"] == ["answered"]
 
 
 def test_build_questions_tolerates_a_non_list_upstream(intercept):
@@ -155,7 +177,7 @@ def _bootstrap_fakes(intercept):
             "/api/agent-groups": [],
             "/api/models": [],
             "/api/sessions": [],
-            "/api/human-questions": [question()],
+            "/api/human-questions": by_status([question()]),
             "/api/runs": [run_row("r9"), run_row("r8", flagged=False)],
         }
     )
@@ -183,7 +205,7 @@ def test_rail_poll_carries_escalations_without_a_second_sweep(intercept):
 def test_notifications_poll_makes_no_runs_call_at_all(intercept):
     calls = _bootstrap_fakes(intercept)
     client().get("/api/notifications")
-    assert [c[1] for c in calls] == ["/api/human-questions"]
+    assert [c[1] for c in calls] == ["/api/human-questions"] * 2
 
 
 def _pending(**extra):
