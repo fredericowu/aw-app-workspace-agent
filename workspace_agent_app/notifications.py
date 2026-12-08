@@ -4,10 +4,11 @@ frontend/app.js's ``S.notifs`` already renders (``noteHtml``/``sysCounts``).
 Feed 1 — agent questions. ``GET /api/human-questions`` is the route
 card feature:ap-mt-human-questions-list-route added specifically to unblock
 this surface (the pending-questions query already existed twice internally;
-only the HTTP route was missing). Answering one calls that same route's
-``POST .../answer`` alias, which — server-side, in agents-platform-multitenant
-— marks the question answered and resumes the asking agent's session with the
-answer as its next prompt. This module only proxies both calls; it cannot
+only the HTTP route was missing). Answering one calls the viewer-bound
+``POST /api/office/questions/{id}/answer`` with the viewer's own identity
+token (never the workspace token), which — server-side, in
+agents-platform-multitenant — marks the question answered and resumes the
+asking agent's session with the answer as its next prompt. This module only proxies both calls; it cannot
 observe the resume happen, only that the platform accepted the answer.
 
 Feed 2 — flow escalations. Runs with ``flow_needs_human`` true, taken from
@@ -25,6 +26,7 @@ reply route can tell a question from an alert without a second lookup.
 from __future__ import annotations
 
 import logging
+from urllib.parse import quote
 
 import httpx
 
@@ -57,15 +59,60 @@ async def fetch_human_questions(
     return rows if isinstance(rows, list) else []
 
 
-async def answer_question(base: str, token: str, question_token: str, text: str) -> dict:
-    """Proxy to ``POST /api/human-questions/{token}/answer``. The platform's
-    own body field is ``answer``, not ``text`` — this is the one seam where
-    this app's and AP-MT's field names differ, so the rename happens here
-    rather than leaking AP-MT's schema into the frontend."""
+class AnswerRefused(Exception):
+    """The platform refused a viewer answer. ``status`` is what the route
+    returns; ``detail`` is a fixed string, never upstream text, so a denial
+    cannot become an existence oracle or leak the question."""
+
+    def __init__(self, status: int, detail: str):
+        super().__init__(detail)
+        self.status = status
+        self.detail = detail
+
+
+async def answer_question(
+    base: str, token: str, question_id: str, text: str, viewer_token: str
+) -> dict:
+    """Answer one pending question AS THE VIEWER.
+
+    ``POST /api/office/questions/{id}/answer`` is the platform's viewer-bound
+    route (HITL R2): it rechecks tenant, live workspace membership and the
+    question/run/workspace binding on every call, records the actor in the
+    text-free audit, and returns one byte-identical 404 for anything foreign,
+    unknown or wrongly bound. The credential is the viewer's own identity
+    token, never the workspace's platform token, so the ledger names a person.
+
+    Only the question id comes from the browser. ``run_id`` and ``workspace``
+    are read here, with the platform token, from the pending list. The body
+    field is ``answer``, not ``text`` (the one seam where the names differ)."""
     async with httpx.AsyncClient() as client:
-        return await ap_client.post_json(
-            client, base, token, f"/api/human-questions/{question_token}/answer", {"answer": text}
-        )
+        pending = await fetch_human_questions(client, base, token, status="pending")
+        row = next((q for q in pending if q.get("id") == question_id), None)
+        workspace = (row or {}).get("workspace_slug")
+        if not row or not workspace:
+            raise AnswerRefused(404, "not found")
+        try:
+            resp = await client.post(
+                f"{base.rstrip('/')}/api/office/questions/{quote(question_id, safe='')}/answer",
+                headers={"Authorization": f"Bearer {viewer_token}"},
+                json={"run_id": row.get("run_id"), "workspace": workspace, "answer": text},
+                timeout=30.0,
+            )
+        except httpx.HTTPError as exc:
+            raise ap_client.APError("could not reach the Agents Platform") from exc
+    if resp.status_code in (401, 403, 404):
+        raise AnswerRefused(404, "not found")
+    if resp.status_code == 400:
+        raise AnswerRefused(400, "answer must be 1 to 8000 characters")
+    if resp.status_code != 200:
+        raise ap_client.APError(f"the platform refused the answer ({resp.status_code})")
+    try:
+        data = resp.json()
+    except ValueError:
+        raise ap_client.APError("bad response from the platform") from None
+    if data.get("outcome") == "already_resolved" and not data.get("by_you"):
+        raise AnswerRefused(409, "question already answered")
+    return {"ok": True}
 
 
 def shape_question(q: dict) -> dict:
@@ -79,7 +126,7 @@ def shape_question(q: dict) -> dict:
         else []
     )
     return {
-        "id": f"hq:{q.get('token')}",
+        "id": f"hq:{q.get('id')}",
         "kind": "question",
         "from_agent": agent,
         "title": f"{agent} needs an answer",

@@ -35,7 +35,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Callable
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -48,6 +48,22 @@ from .store import Store
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
 
 ConfigResolver = Callable[[], tuple[str, str]]
+
+#: The workspace identity cookie (same name aw-backend and AP-MT read).
+IDENTITY_COOKIE = "aw_id_jwt"
+
+
+def _viewer_token(request: Request) -> str:
+    """The signed-in person's own identity token, or "" when the request is
+    not a person: the runtime's IdentityGuard puts the verified claims on
+    ``scope["aw_identity"]``; an API key or scoped key has no viewer."""
+    claims = request.scope.get("aw_identity")
+    if not isinstance(claims, dict) or claims.get("api_key") or claims.get("scoped"):
+        return ""
+    auth = request.headers.get("authorization", "")
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    return request.cookies.get(IDENTITY_COOKIE, "")
 
 
 class NewSession(BaseModel):
@@ -129,18 +145,29 @@ def build_routes(
         return await guarded(notifications_mod.build_questions(base, token))
 
     @app.post("/api/notifications/{note_id}/reply")
-    async def notification_reply(note_id: str, body: Message) -> dict:
-        """Only an agent QUESTION (``hq:<token>``) can be replied to — a flow
-        escalation has no reply action in v1, it is resolved by working the
-        run/card, not by a text answer."""
+    async def notification_reply(note_id: str, body: Message, request: Request) -> dict:
+        """Only an agent QUESTION (``hq:<question id>``) can be replied to — a
+        flow escalation has no reply action in v1, it is resolved by working
+        the run/card, not by a text answer. The answer is made as the
+        VIEWER: their own identity token goes upstream, never the platform
+        token. No viewer identity (an API key, a scoped key, standalone mode)
+        is the same 404 the platform gives a foreign question."""
         base, token = creds()
-        kind, _, question_token = note_id.partition(":")
-        if kind != "hq" or not question_token:
+        kind, _, question_id = note_id.partition(":")
+        if kind != "hq" or not question_id:
             raise HTTPException(status_code=400, detail="this notice has no reply action")
         text = body.text.strip()
         if not text:
             raise HTTPException(status_code=400, detail="text is required")
-        return await guarded(notifications_mod.answer_question(base, token, question_token, text))
+        viewer = _viewer_token(request)
+        if not viewer:
+            raise HTTPException(status_code=404, detail="not found")
+        try:
+            return await guarded(
+                notifications_mod.answer_question(base, token, question_id, text, viewer)
+            )
+        except notifications_mod.AnswerRefused as exc:
+            raise HTTPException(status_code=exc.status, detail=exc.detail) from None
 
     # ---- sessions rail -------------------------------------------------
 
