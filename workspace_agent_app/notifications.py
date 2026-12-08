@@ -40,6 +40,11 @@ log = logging.getLogger("aw_apps.workspace_agent.notifications")
 #: filter instead of vanishing the moment it is no longer pending.
 QUESTION_LIMIT = 100
 
+#: Replied tab window: its own query, so newer pending rows cannot crowd
+#: answered ones out of a shared window. The route has no offset/search, so
+#: this is the bound; older answers beyond it are not listed.
+REPLIED_LIMIT = 1000
+
 #: Id lookup for a reply: wide enough that newer rows cannot hide the target.
 LOOKUP_LIMIT = 5000
 
@@ -145,13 +150,14 @@ def shape_question(q: dict) -> dict:
     agent = q.get("agent_slug") or "unknown"
     answer = q.get("answer")
     replies = (
-        [{"role": "user", "text": answer, "at": sessions_mod.epoch(q.get("created_at"))}]
+        [{"role": "user", "text": answer, "at": sessions_mod.epoch(q.get("answered_at") or q.get("created_at"))}]
         if answer
         else []
     )
     return {
         "id": f"hq:{q.get('id')}",
         "kind": "question",
+        "status": status,
         "from_agent": agent,
         "title": f"{agent} needs an answer",
         "body": q.get("question") or "",
@@ -165,6 +171,14 @@ def shape_question(q: dict) -> dict:
         },
         "replies": replies,
         "suggestions": list(QUESTION_SUGGESTIONS) if state == "open" else [],
+        # Replied tab: who/when/via, from the same tenant-scoped ledger rows.
+        "answered": {
+            "at": sessions_mod.epoch(q.get("answered_at")) if q.get("answered_at") else None,
+            "via": q.get("answered_via"),
+            "by": q.get("answered_by"),
+        }
+        if state == "resolved"
+        else None,
     }
 
 
@@ -195,8 +209,13 @@ async def build_questions(base: str, token: str) -> dict:
     here — it rides on the rail's own runs sweep (``sessions.flagged_runs``),
     so the System tab adds no second ``/api/runs`` call anywhere."""
     async with httpx.AsyncClient() as client:
-        questions = await fetch_human_questions(client, base, token)
-    notes = [shape_question(q) for q in questions]
+        # Two bounded queries instead of one shared "all" window; status
+        # "superseded" and the like are not notices and never appear.
+        pending = await fetch_human_questions(client, base, token, status="pending")
+        answered = await fetch_human_questions(
+            client, base, token, status="answered", limit=REPLIED_LIMIT
+        )
+    notes = [shape_question(q) for q in pending + answered]
     notes.sort(key=lambda n: n["at"], reverse=True)
     return {"notifications": notes}
 

@@ -1252,7 +1252,7 @@ function sysCounts() {
     needs: open.filter((n) => n.severity === 'action' || n.severity === 'critical').length,
     questions: open.filter((n) => n.kind === 'question').length,
     alerts: open.filter((n) => n.kind === 'alert').length,
-    resolved: S.notifs.filter((n) => n.state === 'resolved').length,
+    replied: S.notifs.filter(isReplied).length,
     open: open.length,
   };
 }
@@ -1266,19 +1266,31 @@ function updateBadges() {
   $('#nNeeds').textContent = c.needs;
   $('#nQ').textContent = c.questions;
   $('#nA').textContent = c.alerts;
-  $('#nR').textContent = c.resolved;
+  $('#nR').textContent = c.replied;
   $('#drawerSub').textContent = c.needs
     ? `${c.needs} waiting on you · ${c.open} open`
     : `Nothing waiting on you · ${c.open} open`;
   S.stats.needs_you = c.needs;
 }
 
+/** An answered agent question: lives in the Replied tab, never in the lists. */
+function isReplied(n) { return n.kind === 'question' && n.status === 'answered'; }
+
+function repliedMatches(n, q) {
+  const a = n.answered || {};
+  const hay = [n.id, n.id.replace(/^hq:/, ''), n.body, n.replies.map((r) => r.text).join(' '),
+    a.by, a.via, n.from_agent].join('\n').toLowerCase();
+  return hay.includes(q);
+}
+
 function filteredNotifs() {
   const f = S.sysFilter;
+  const q = ($('#sysSearch')?.value || '').trim().toLowerCase();
   return S.notifs
     .filter((n) => {
+      if (f === 'replied') return isReplied(n) && (!q || repliedMatches(n, q));
+      if (isReplied(n)) return false;
       if (f === 'all') return true;
-      if (f === 'resolved') return n.state === 'resolved';
       if (n.state !== 'open') return false;
       if (f === 'needs') return n.severity === 'action' || n.severity === 'critical';
       if (f === 'questions') return n.kind === 'question';
@@ -1293,12 +1305,13 @@ function renderSystem() {
   $$('#sysFilters .seg-btn').forEach((b) =>
     b.classList.toggle('is-active', b.dataset.filter === S.sysFilter));
 
+  $('#sysSearch').hidden = S.sysFilter !== 'replied';
   const c = sysCounts();
   $('#sysSummary').innerHTML = [
     { n: c.needs, l: 'Needs you', cls: c.needs ? 'stat--crit' : '' },
     { n: c.questions, l: 'Questions' },
     { n: c.alerts, l: 'Alerts' },
-    { n: c.resolved, l: 'Resolved' },
+    { n: c.replied, l: 'Replied' },
   ].map((s) => `<div class="stat ${s.cls || ''}">
       <div class="stat-n">${s.n}</div><div class="stat-l">${s.l}</div></div>`).join('');
 
@@ -1313,12 +1326,12 @@ function renderSystem() {
       needs: 'Nothing waiting on you',
       questions: 'No open agent questions',
       alerts: 'No open alerts',
-      resolved: 'Nothing resolved yet',
+      replied: 'Nothing replied yet',
       all: 'Nothing here at all',
     };
     $('#sysEmptyTitle').textContent = titles[S.sysFilter];
-    $('#sysEmptyWhy').textContent = S.sysFilter === 'resolved'
-      ? 'Answered questions and acknowledged alerts collect here.'
+    $('#sysEmptyWhy').textContent = S.sysFilter === 'replied'
+      ? ($('#sysSearch')?.value ? 'No replied question matches that search.' : 'Questions you answered collect here.')
       : 'New notices land here and ring the bell in the top bar. Nothing is hiding behind this view.';
     $('#sysShowAll').hidden = S.sysFilter === 'all';
     return;
@@ -1349,6 +1362,9 @@ function noteHtml(n) {
           <div class="note-sub">
             <span class="tag">${NOTE_KIND_LABEL[n.kind]}</span>
             ${n.state === 'resolved' ? '<span class="tag tag--ok">resolved</span>' : ''}
+            ${n.answered?.via ? `<span class="tag">via ${esc(n.answered.via)}</span>` : ''}
+            ${n.answered?.by ? `<span class="tag">by ${esc(n.answered.by)}</span>` : ''}
+            ${n.answered?.at ? `<span class="tag">answered ${agoPhrase(n.answered.at)}</span>` : ''}
             <span>from <b style="color:var(--ink-2)">${esc(a?.name ?? n.from_agent)}</b></span>
             <span class="tag tag--mono">${esc(ctx.run ?? 'no run')}</span>
             ${ctx.card ? `<span class="tag tag--mono">card ${esc(ctx.card)}</span>` : ''}
@@ -1438,6 +1454,8 @@ async function replyTo(id, text) {
   }
   n.replies.push({ role: 'user', text: value, at: Date.now() / 1000 });
   n.state = 'resolved';
+  n.status = 'answered';
+  n.answered = { at: Date.now() / 1000, via: 'workspace-agent', by: null };
   toast(`Answer sent — ${agentBy(n.from_agent)?.name ?? n.from_agent} is resuming`, 'ok');
   renderSystem();
   renderDrawer();
@@ -1448,7 +1466,7 @@ async function replyTo(id, text) {
 
 function renderDrawer() {
   updateBadges();
-  const list = S.notifs.slice().sort((a, b) => {
+  const list = S.notifs.filter((n) => !isReplied(n)).sort((a, b) => {
     const rank = (n) => (n.state === 'open' ? 0 : 1);
     return rank(a) - rank(b) || b.at - a.at;
   });
@@ -1477,7 +1495,7 @@ function renderDrawer() {
     const id = b.dataset.noteJump;
     const n = S.notifs.find((x) => x.id === id);
     closeDrawer();
-    S.sysFilter = n?.state === 'resolved' ? 'resolved' : 'all';
+    S.sysFilter = n && isReplied(n) ? 'replied' : 'all';
     setView('system');
     requestAnimationFrame(() => {
       const card = $(`.note[data-note="${id}"]`);
@@ -1978,6 +1996,7 @@ function wire() {
   $$('#sysFilters .seg-btn').forEach((b) => b.onclick = () => {
     S.sysFilter = b.dataset.filter; renderSystem();
   });
+  $('#sysSearch').oninput = () => renderSystem();
   $('#sysShowAll').onclick = () => { S.sysFilter = 'all'; renderSystem(); };
 
   // drawer + bell
