@@ -219,7 +219,7 @@ def test_answer_unknown_or_unscoped_question_never_reaches_the_answer_route(inte
     assert e.value.status == 404
     with pytest.raises(notes.AnswerRefused):
         asyncio.run(notes.answer_question("http://ap", "p", "nope", "yes", "v"))
-    assert [c[1] for c in calls] == ["/api/human-questions", "/api/runs/r1", "/api/human-questions"]
+    assert [c[1] for c in calls] == ["/api/human-questions", "/api/runs/r1", "/api/human-questions", "/api/human-questions"]
 
 
 def test_answer_legacy_row_takes_the_workspace_from_the_run(monkeypatch):
@@ -245,8 +245,8 @@ def test_answer_retry_after_commit_reaches_the_platform_by_you(monkeypatch):
 
     def handler(request):
         if request.url.path == "/api/human-questions":
-            assert request.url.params["status"] == "all"
-            return httpx.Response(200, json=[_pending(status="answered" if state["answered"] else "pending")])
+            rows = [_pending(status="answered" if state["answered"] else "pending")]
+            return httpx.Response(200, json=[r for r in rows if request.url.params["status"] in ("all", r["status"])])
         state["answered"] = True
         return httpx.Response(200, json={"outcome": "already_resolved", "by_you": True})
 
@@ -256,16 +256,33 @@ def test_answer_retry_after_commit_reaches_the_platform_by_you(monkeypatch):
         assert asyncio.run(notes.answer_question("http://ap", "p", "q1", "yes", "v")) == {"ok": True}
 
 
-def test_answer_run_lookup_failure_is_a_404(monkeypatch):
+@pytest.mark.parametrize("code,refused", [(404, True), (403, True), (500, False)])
+def test_answer_run_lookup_denial_is_404_but_outage_is_502_path(monkeypatch, code, refused):
     def handler(request):
         if request.url.path == "/api/human-questions":
             return httpx.Response(200, json=[question()])
-        return httpx.Response(500, json={})
+        return httpx.Response(code, json={})
 
     _PatchedClient.handler = staticmethod(handler)
     monkeypatch.setattr(httpx, "AsyncClient", _PatchedClient)
-    with pytest.raises(notes.AnswerRefused):
+    with pytest.raises(notes.AnswerRefused if refused else ap_client.APError):
         asyncio.run(notes.answer_question("http://ap", "p", "q1", "yes", "v"))
+
+
+def test_answer_lookup_is_not_cut_off_by_the_feed_limit(monkeypatch):
+    """The lookup asks for a window wider than the feed's 100 rows."""
+    limits = []
+
+    def handler(request):
+        if request.url.path == "/api/human-questions":
+            limits.append(int(request.url.params["limit"]))
+            return httpx.Response(200, json=[_pending()])
+        return httpx.Response(200, json={"outcome": "accepted"})
+
+    _PatchedClient.handler = staticmethod(handler)
+    monkeypatch.setattr(httpx, "AsyncClient", _PatchedClient)
+    asyncio.run(notes.answer_question("http://ap", "p", "q1", "yes", "v"))
+    assert limits == [notes.LOOKUP_LIMIT] and notes.LOOKUP_LIMIT > notes.QUESTION_LIMIT
 
 
 @pytest.mark.parametrize("up,status", [(401, 404), (403, 404), (404, 404), (400, 400)])
