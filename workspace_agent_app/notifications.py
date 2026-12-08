@@ -40,6 +40,9 @@ log = logging.getLogger("aw_apps.workspace_agent.notifications")
 #: filter instead of vanishing the moment it is no longer pending.
 QUESTION_LIMIT = 100
 
+#: Id lookup for a reply: wide enough that newer rows cannot hide the target.
+LOOKUP_LIMIT = 5000
+
 #: Static quick-fills for the reply box — PO-approved copy, not derived
 #: data, so it is not the mock data acceptance criterion 7 forbids.
 QUESTION_SUGGESTIONS = ("Yes, proceed.", "No, stop here.", "Go with the safer option.")
@@ -51,10 +54,10 @@ def _preview(text: str, limit: int = 110) -> str:
 
 
 async def fetch_human_questions(
-    client: httpx.AsyncClient, base: str, token: str, status: str = "all"
+    client: httpx.AsyncClient, base: str, token: str, status: str = "all", limit: int = QUESTION_LIMIT
 ) -> list[dict]:
     rows = await ap_client.get_json(
-        client, base, token, "/api/human-questions", status=status, limit=QUESTION_LIMIT
+        client, base, token, "/api/human-questions", status=status, limit=limit
     )
     return rows if isinstance(rows, list) else []
 
@@ -83,13 +86,34 @@ async def answer_question(
     token, never the workspace's platform token, so the ledger names a person.
 
     Only the question id comes from the browser. ``run_id`` and ``workspace``
-    are read here, with the platform token, from the pending list. The body
+    are read here, with the platform token, from the question list (and the run, for older rows with no workspace snapshot). The body
     field is ``answer``, not ``text`` (the one seam where the names differ)."""
     async with httpx.AsyncClient() as client:
-        pending = await fetch_human_questions(client, base, token, status="pending")
-        row = next((q for q in pending if q.get("id") == question_id), None)
-        workspace = (row or {}).get("workspace_slug")
-        if not row or not workspace:
+        # Pending first (the common case), then any status so a retry after a
+        # committed-but-lost answer still reaches the platform's own
+        # already_resolved/by_you handling. LOOKUP_LIMIT, not the feed's
+        # QUESTION_LIMIT: newer rows must not push the target out of the window.
+        row = None
+        for status in ("pending", "all"):
+            rows = await fetch_human_questions(client, base, token, status=status, limit=LOOKUP_LIMIT)
+            row = next((q for q in rows if q.get("id") == question_id), None)
+            if row:
+                break
+        if not row:
+            raise AnswerRefused(404, "not found")
+        workspace = row.get("workspace_slug")
+        if not workspace:
+            # Older rows carry no workspace snapshot; the run's own workspace is
+            # what the platform's authorization falls back to. A missing or
+            # denied run is a 404; an outage is a 502 the viewer can retry.
+            try:
+                run = await ap_client.get_json(client, base, token, f"/api/runs/{row.get('run_id')}")
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code not in (403, 404):
+                    raise ap_client.APError("could not look up the question's run") from exc
+                run = None
+            workspace = (run or {}).get("workspace") if isinstance(run, dict) else None
+        if not workspace:
             raise AnswerRefused(404, "not found")
         try:
             resp = await client.post(
