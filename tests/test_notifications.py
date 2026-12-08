@@ -88,7 +88,7 @@ def test_preview_collapses_and_truncates():
 
 def test_shape_question_open_has_suggestions_and_session():
     n = notes.shape_question(question())
-    assert n["id"] == "hq:tok1" and n["kind"] == "question" and n["state"] == "open"
+    assert n["id"] == "hq:q1" and n["kind"] == "question" and n["state"] == "open"
     assert n["context"] == {"run": "r1", "session": "s1", "card": "card1"}
     assert n["from_agent"] == "architect" and n["body"] == "Ship it?"
     assert n["suggestions"] and n["replies"] == []
@@ -119,9 +119,9 @@ def test_shape_escalation_falls_back_when_there_is_no_prompt():
 
 
 def test_build_questions_is_one_call_and_never_touches_the_runs_sweep(intercept):
-    calls = intercept({"/api/human-questions": [question(), question(token="t2")]})
+    calls = intercept({"/api/human-questions": [question(), question(id="q2", token="t2")]})
     out = asyncio.run(notes.build_questions("http://ap", "tok"))
-    assert sorted(n["id"] for n in out["notifications"]) == ["hq:t2", "hq:tok1"]
+    assert sorted(n["id"] for n in out["notifications"]) == ["hq:q1", "hq:q2"]
     assert [c[1] for c in calls] == ["/api/human-questions"]
     assert "status=all" in calls[0][2]
 
@@ -166,7 +166,7 @@ def test_bootstrap_makes_exactly_one_runs_sweep_and_still_lists_both_feeds(inter
     calls = _bootstrap_fakes(intercept)
     body = client().get("/api/bootstrap").json()
     assert len(_runs_sweep_calls(calls)) == 1
-    assert sorted(n["id"] for n in body["notifications"]) == ["esc:r9", "hq:tok1"]
+    assert sorted(n["id"] for n in body["notifications"]) == ["esc:r9", "hq:q1"]
     assert body["stats"]["needs_you"] == 2
 
 
@@ -186,17 +186,70 @@ def test_notifications_poll_makes_no_runs_call_at_all(intercept):
     assert [c[1] for c in calls] == ["/api/human-questions"]
 
 
-def test_answer_question_posts_answer_field_not_text(intercept):
+def _pending(**extra):
+    return question(workspace_slug="ws1", **extra)
+
+
+def test_answer_posts_as_the_viewer_with_answer_field_and_server_side_scope(monkeypatch):
     seen = {}
 
-    def ok(request):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/human-questions":
+            return httpx.Response(200, json=[_pending()])
+        seen["path"] = request.url.path
+        seen["auth"] = request.headers["authorization"]
         seen["body"] = request.read()
-        return {"ok": True}
+        return httpx.Response(200, json={"outcome": "accepted"})
 
-    intercept({"/api/human-questions/tok1/answer": ok})
-    out = asyncio.run(notes.answer_question("http://ap", "tok", "tok1", "yes"))
+    _PatchedClient.handler = staticmethod(handler)
+    monkeypatch.setattr(httpx, "AsyncClient", _PatchedClient)
+    out = asyncio.run(notes.answer_question("http://ap", "platform", "q1", "yes", "viewer-jwt"))
     assert out == {"ok": True}
-    assert b'"answer"' in seen["body"] and b'"yes"' in seen["body"]
+    assert seen["path"] == "/api/office/questions/q1/answer"
+    assert seen["auth"] == "Bearer viewer-jwt" and "platform" not in seen["auth"]
+    assert b'"answer"' in seen["body"] and b'"run_id": "r1"' in seen["body"] or b'"run_id":"r1"' in seen["body"]
+    assert b"ws1" in seen["body"]
+
+
+def test_answer_unknown_or_unscoped_question_never_reaches_the_answer_route(intercept):
+    calls = intercept({"/api/human-questions": [question()]})  # no workspace_slug
+    with pytest.raises(notes.AnswerRefused) as e:
+        asyncio.run(notes.answer_question("http://ap", "p", "q1", "yes", "v"))
+    assert e.value.status == 404
+    with pytest.raises(notes.AnswerRefused):
+        asyncio.run(notes.answer_question("http://ap", "p", "nope", "yes", "v"))
+    assert [c[1] for c in calls] == ["/api/human-questions"] * 2
+
+
+@pytest.mark.parametrize("up,status", [(401, 404), (403, 404), (404, 404), (400, 400)])
+def test_answer_maps_platform_refusals_to_fixed_details(monkeypatch, up, status):
+    def handler(request):
+        if request.url.path == "/api/human-questions":
+            return httpx.Response(200, json=[_pending()])
+        return httpx.Response(up, json={"detail": "SECRET question text"})
+
+    _PatchedClient.handler = staticmethod(handler)
+    monkeypatch.setattr(httpx, "AsyncClient", _PatchedClient)
+    with pytest.raises(notes.AnswerRefused) as e:
+        asyncio.run(notes.answer_question("http://ap", "p", "q1", "yes", "v"))
+    assert e.value.status == status and "SECRET" not in e.value.detail
+
+
+def test_answer_lost_race_is_409_but_own_replay_is_ok(monkeypatch):
+    out = {"outcome": "already_resolved", "by_you": False}
+
+    def handler(request):
+        if request.url.path == "/api/human-questions":
+            return httpx.Response(200, json=[_pending()])
+        return httpx.Response(200, json=out)
+
+    _PatchedClient.handler = staticmethod(handler)
+    monkeypatch.setattr(httpx, "AsyncClient", _PatchedClient)
+    with pytest.raises(notes.AnswerRefused) as e:
+        asyncio.run(notes.answer_question("http://ap", "p", "q1", "yes", "v"))
+    assert e.value.status == 409
+    out["by_you"] = True
+    assert asyncio.run(notes.answer_question("http://ap", "p", "q1", "yes", "v")) == {"ok": True}
 
 
 # ---- routes ---------------------------------------------------------------
@@ -226,29 +279,98 @@ def test_notifications_route_passes_through_and_502s(monkeypatch):
     assert client().get("/api/notifications").status_code == 502
 
 
-def test_reply_proxies_to_the_question_token(monkeypatch):
+class _Identity:
+    """ASGI shim standing in for the runtime's IdentityGuard."""
+
+    def __init__(self, app, claims):
+        self.app, self.claims = app, claims
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and self.claims is not None:
+            scope["aw_identity"] = self.claims
+        await self.app(scope, receive, send)
+
+
+def viewer_client(claims):
+    app = routes_mod.build_routes(lambda: ("http://ap", "platform"))
+    return TestClient(_Identity(app, claims))
+
+
+def test_reply_forwards_the_viewers_own_token_not_the_platform_token(monkeypatch):
     seen = {}
 
-    async def fake(base, token, qtoken, text):
-        seen.update(qtoken=qtoken, text=text)
+    async def fake(base, token, qid, text, viewer):
+        seen.update(token=token, qid=qid, text=text, viewer=viewer)
         return {"ok": True}
 
     monkeypatch.setattr(notes, "answer_question", fake)
-    r = client().post("/api/notifications/hq:tok1/reply", json={"text": "  go  "})
-    assert r.status_code == 200 and seen == {"qtoken": "tok1", "text": "go"}
+    r = viewer_client({"sub": "7"}).post(
+        "/api/notifications/hq:q1/reply", json={"text": "  go  "},
+        headers={"Authorization": "Bearer viewer-jwt"},
+    )
+    assert r.status_code == 200
+    assert seen == {"token": "platform", "qid": "q1", "text": "go", "viewer": "viewer-jwt"}
+    c = viewer_client({"sub": "7"})
+    c.cookies.set("aw_id_jwt", "cookie-jwt")
+    assert c.post("/api/notifications/hq:q1/reply", json={"text": "go"}).status_code == 200
+    assert seen["viewer"] == "cookie-jwt"
 
 
-def test_reply_refuses_an_escalation_and_a_blank_answer(monkeypatch):
-    c = client()
+@pytest.mark.parametrize("claims", [None, {"api_key": True}, {"scoped": True}, "x"])
+def test_reply_without_a_person_is_404_and_never_calls_upstream(monkeypatch, claims):
+    async def boom(*a):
+        raise AssertionError("upstream must not be reached")
+
+    monkeypatch.setattr(notes, "answer_question", boom)
+    r = viewer_client(claims).post(
+        "/api/notifications/hq:q1/reply", json={"text": "x"},
+        headers={"Authorization": "Bearer t"},
+    )
+    assert r.status_code == 404 and r.json() == {"detail": "not found"}
+
+
+def test_reply_refusal_status_passes_through_without_upstream_text(monkeypatch):
+    async def refuse(*a):
+        raise notes.AnswerRefused(409, "question already answered")
+
+    monkeypatch.setattr(notes, "answer_question", refuse)
+    r = viewer_client({"sub": "7"}).post(
+        "/api/notifications/hq:q1/reply", json={"text": "x"},
+        headers={"Authorization": "Bearer t"},
+    )
+    assert r.status_code == 409 and r.json() == {"detail": "question already answered"}
+
+
+def test_reply_refuses_an_escalation_and_a_blank_answer():
+    c = viewer_client({"sub": "7"})
     assert c.post("/api/notifications/esc:r9/reply", json={"text": "x"}).status_code == 400
     assert c.post("/api/notifications/hq:/reply", json={"text": "x"}).status_code == 400
     assert c.post("/api/notifications/hq:t/reply", json={"text": "  "}).status_code == 400
 
 
-def test_reply_surfaces_a_platform_refusal_as_502(monkeypatch):
-    async def refuse(base, token, qtoken, text):
-        raise ap_client.APError("question already answered")
+def test_reply_surfaces_a_platform_outage_as_502(monkeypatch):
+    async def down(*a):
+        raise ap_client.APError("down")
 
-    monkeypatch.setattr(notes, "answer_question", refuse)
-    r = client().post("/api/notifications/hq:t/reply", json={"text": "x"})
-    assert r.status_code == 502 and "already answered" in r.json()["detail"]
+    monkeypatch.setattr(notes, "answer_question", down)
+    r = viewer_client({"sub": "7"}).post(
+        "/api/notifications/hq:t/reply", json={"text": "x"}, headers={"Authorization": "Bearer t"}
+    )
+    assert r.status_code == 502
+
+
+@pytest.mark.parametrize("answer", ["transport", 500, "notjson"])
+def test_answer_upstream_failures_are_apierrors(monkeypatch, answer):
+    def handler(request):
+        if request.url.path == "/api/human-questions":
+            return httpx.Response(200, json=[_pending()])
+        if answer == "transport":
+            raise httpx.ConnectError("down")
+        if answer == "notjson":
+            return httpx.Response(200, content=b"<html>")
+        return httpx.Response(answer, json={"detail": "x"})
+
+    _PatchedClient.handler = staticmethod(handler)
+    monkeypatch.setattr(httpx, "AsyncClient", _PatchedClient)
+    with pytest.raises(ap_client.APError):
+        asyncio.run(notes.answer_question("http://ap", "p", "q1", "yes", "v"))

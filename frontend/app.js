@@ -1416,8 +1416,9 @@ function wireNotes(root) {
   });
 }
 
-/** Answer an agent question inline. Posts to the real
-    POST /api/human-questions/{token}/answer alias (proxied), which resumes
+/** Answer an agent question inline. Posts via the proxy to the
+    viewer-bound POST /api/office/questions/{id}/answer (as YOU, not the
+    workspace token), which resumes
     the asking run server-side with the answer as its next prompt — this app
     only learns that the platform accepted it, not that the resume actually
     ran; opening the session (see the "Open session →" jump button once
