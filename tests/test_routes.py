@@ -357,3 +357,20 @@ def test_bootstrap_degrades_the_rail_instead_of_502ing_the_whole_page(monkeypatc
     assert body["degraded"] == ["sessions"]
     assert body["sessions"] == []
     assert "hq:b3f07ffb0f194957b6e600be525fb84b" in [n["id"] for n in body["notifications"]]
+
+
+def test_bootstrap_still_loads_when_the_runs_sweep_also_fails(monkeypatch):
+    async def fake_fetch_bootstrap(base, token):
+        return {"agents": [], "squads": [], "models": {}, "stats": {"agents": 0}}
+
+    async def failing(*a, **k):
+        raise ap_client.APError("could not reach the Agents Platform: ReadTimeout")
+
+    monkeypatch.setattr(ap_client, "fetch_bootstrap", fake_fetch_bootstrap)
+    monkeypatch.setattr(sessions_mod, "build_rail", failing)
+    monkeypatch.setattr(sessions_mod, "fetch_sweep", failing)
+    _stub_notifications(monkeypatch)
+    resp = TestClient(build_routes(lambda: ("http://ap", "tok"))).get("/api/bootstrap")
+    assert resp.status_code == 200
+    assert resp.json()["degraded"] == ["sessions"]
+    assert resp.json()["notifications"] == []
