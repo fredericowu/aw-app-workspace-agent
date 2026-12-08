@@ -345,9 +345,15 @@ def test_bootstrap_degrades_the_rail_instead_of_502ing_the_whole_page(monkeypatc
         "id": "hq:b3f07ffb0f194957b6e600be525fb84b", "state": "open",
         "severity": "action", "at": 1,
     }])
+    async def fake_sweep(client, base, token):
+        return [{"id": "r1", "flow_needs_human": True, "started_at": 5}]
+
+    monkeypatch.setattr(sessions_mod, "fetch_sweep", fake_sweep)
     resp = TestClient(build_routes(lambda: ("http://ap", "tok"))).get("/api/bootstrap")
     assert resp.status_code == 200
     body = resp.json()
+    # the sweep succeeded, so the escalation survives the failed session list
+    assert any(n["id"] == "esc:r1" for n in body["notifications"])
     assert body["degraded"] == ["sessions"]
     assert body["sessions"] == []
-    assert [n["id"] for n in body["notifications"]] == ["hq:b3f07ffb0f194957b6e600be525fb84b"]
+    assert "hq:b3f07ffb0f194957b6e600be525fb84b" in [n["id"] for n in body["notifications"]]

@@ -663,12 +663,15 @@ function renderChannels() {
   };
 
   if (!list.length) {
-    const title = S.sessionQ ? 'No match'
+    const title = S.sessionsDegraded ? 'Sessions unavailable'
+      : S.sessionQ ? 'No match'
       : S.scope === 'archived' ? 'Nothing archived'
         : S.scope === 'agent' ? 'Nothing dispatched'
           : S.scope === 'user' ? 'You have not started one yet'
             : 'No sessions yet';
-    const why = S.sessionQ
+    const why = S.sessionsDegraded
+      ? 'The session list timed out while loading. It retries automatically; your sessions are not gone.'
+      : S.sessionQ
       ? `Nothing ${S.scope === 'all' ? 'in any session' : `${SCOPE_NOUN[S.scope]}`} mentions “${esc(S.sessionQ)}”.`
       : S.scope === 'agent'
         ? 'Sessions one agent opens on another land here. Nothing has been dispatched yet.'
@@ -1799,6 +1802,7 @@ async function refreshRail() {
   let r;
   try { r = await api(`sessions${full ? '?full=1' : ''}`); } catch { return; }
 
+  S.sessionsDegraded = false;
   const mine = new Map(S.sessions.map((s) => [s.id, s]));
   const merged = r.sessions.map((fresh) => {
     const cur = mine.get(fresh.id);
@@ -2074,6 +2078,7 @@ async function boot() {
   S.squads = data.squads;
   S.agents = data.agents;
   S.sessions = data.sessions;
+  S.sessionsDegraded = (data.degraded || []).includes('sessions');
   S.notifs = data.notifications;
   S.stats = data.stats;
   S.ticker = data.ticker;
