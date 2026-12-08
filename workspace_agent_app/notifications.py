@@ -145,7 +145,7 @@ def shape_question(q: dict) -> dict:
     agent = q.get("agent_slug") or "unknown"
     answer = q.get("answer")
     replies = (
-        [{"role": "user", "text": answer, "at": sessions_mod.epoch(q.get("created_at"))}]
+        [{"role": "user", "text": answer, "at": sessions_mod.epoch(q.get("answered_at") or q.get("created_at"))}]
         if answer
         else []
     )
@@ -165,6 +165,14 @@ def shape_question(q: dict) -> dict:
         },
         "replies": replies,
         "suggestions": list(QUESTION_SUGGESTIONS) if state == "open" else [],
+        # Replied tab: who/when/via, from the same tenant-scoped ledger rows.
+        "answered": {
+            "at": sessions_mod.epoch(q.get("answered_at")) if q.get("answered_at") else None,
+            "via": q.get("answered_via"),
+            "by": q.get("answered_by"),
+        }
+        if state == "resolved"
+        else None,
     }
 
 

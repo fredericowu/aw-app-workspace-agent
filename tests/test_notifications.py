@@ -438,3 +438,14 @@ def test_answer_upstream_failures_are_apierrors(monkeypatch, answer):
     monkeypatch.setattr(httpx, "AsyncClient", _PatchedClient)
     with pytest.raises(ap_client.APError):
         asyncio.run(notes.answer_question("http://ap", "p", "q1", "yes", "v"))
+
+
+def test_answered_question_carries_replied_metadata():
+    pending = notes.shape_question(question())
+    assert pending["answered"] is None
+    done = notes.shape_question(
+        question(status="answered", answer="ok", answered_at="2026-12-08T10:00:00", answered_via="telegram", answered_by="u1")
+    )
+    assert done["state"] == "resolved"
+    assert done["answered"]["via"] == "telegram" and done["answered"]["by"] == "u1"
+    assert done["answered"]["at"] and done["replies"][0]["at"] == done["answered"]["at"]

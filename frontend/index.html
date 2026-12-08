@@ -246,10 +246,13 @@
           <button class="seg-btn is-active" data-filter="needs">Needs you <span class="seg-n" id="nNeeds">0</span></button>
           <button class="seg-btn" data-filter="questions">Agent questions <span class="seg-n" id="nQ">0</span></button>
           <button class="seg-btn" data-filter="alerts">Alerts <span class="seg-n" id="nA">0</span></button>
-          <button class="seg-btn" data-filter="resolved">Resolved <span class="seg-n" id="nR">0</span></button>
+          <button class="seg-btn" data-filter="replied">Replied <span class="seg-n" id="nR">0</span></button>
           <button class="seg-btn" data-filter="all">All</button>
         </div>
 
+        <input type="search" id="sysSearch" class="input" hidden
+               placeholder="Search replied: id, question, answer, who, via"
+               aria-label="Search replied questions" autocomplete="off">
         <div class="sys-list" id="sysList"></div>
 
         <div class="empty" id="sysEmpty" hidden>
