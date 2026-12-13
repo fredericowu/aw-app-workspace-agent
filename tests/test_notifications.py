@@ -578,3 +578,28 @@ def test_dismiss_route_refusal_passes_through_and_escalations_cannot_be_dismisse
     assert r.status_code == 409 and r.json() == {"detail": "question already closed"}
     assert c.post("/api/notifications/esc:r9/dismiss", headers=h).status_code == 400
     assert c.post("/api/notifications/hq:/dismiss", headers=h).status_code == 400
+
+
+def test_dismiss_unreachable_platform_is_an_ap_error(monkeypatch):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/human-questions":
+            return httpx.Response(200, json=[question()])
+        raise httpx.ConnectError("down")
+
+    _PatchedClient.handler = staticmethod(handler)
+    monkeypatch.setattr(httpx, "AsyncClient", _PatchedClient)
+    with pytest.raises(ap_client.APError):
+        asyncio.run(notes.dismiss_question("http://ap", "platform", "q1"))
+
+
+@pytest.mark.parametrize("content", [b"not json", b"[1]"])
+def test_dismiss_bad_platform_body_is_an_ap_error(monkeypatch, content):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/human-questions":
+            return httpx.Response(200, json=[question()])
+        return httpx.Response(200, content=content)
+
+    _PatchedClient.handler = staticmethod(handler)
+    monkeypatch.setattr(httpx, "AsyncClient", _PatchedClient)
+    with pytest.raises(ap_client.APError):
+        asyncio.run(notes.dismiss_question("http://ap", "platform", "q1"))
