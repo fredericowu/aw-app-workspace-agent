@@ -144,6 +144,42 @@ async def answer_question(
     return {"ok": True}
 
 
+async def dismiss_question(base: str, token: str, question_id: str) -> dict:
+    """Dismiss one PENDING agent question (status ``cancelled``, persisted by
+    the platform, so it stays gone after a reload).
+
+    ``POST /api/human-questions/dismiss`` is the human-side counterpart of
+    the agent's ``dismiss_human_question`` tool (that one is bound to the
+    asking run and refuses a person). It is tenant-scoped by the platform
+    token. The id is checked against the tenant's own pending list first, so
+    only a real, still-pending question of this tenant is ever sent, and an
+    unknown or foreign id is the same fixed 404 as the reply route."""
+    async with httpx.AsyncClient() as client:
+        rows = await fetch_human_questions(client, base, token, status="pending", limit=LOOKUP_LIMIT)
+        if not any(q.get("id") == question_id for q in rows):
+            raise AnswerRefused(404, "not found")
+        try:
+            resp = await client.post(
+                f"{base.rstrip('/')}/api/human-questions/dismiss",
+                headers={"Authorization": f"Bearer {token}"},
+                json={"ids": [question_id]},
+                timeout=30.0,
+            )
+        except httpx.HTTPError as exc:
+            raise ap_client.APError("could not reach the Agents Platform") from exc
+    if resp.status_code in (401, 403, 404):
+        raise AnswerRefused(404, "not found")
+    if resp.status_code != 200:
+        raise ap_client.APError(f"the platform refused the dismissal ({resp.status_code})")
+    try:
+        dismissed = resp.json().get("dismissed") or []
+    except (ValueError, AttributeError):
+        raise ap_client.APError("bad response from the platform") from None
+    if question_id not in dismissed:
+        raise AnswerRefused(409, "question already closed")
+    return {"ok": True}
+
+
 def shape_question(q: dict) -> dict:
     status = q.get("status") or "pending"
     state = "resolved" if status != "pending" else "open"
