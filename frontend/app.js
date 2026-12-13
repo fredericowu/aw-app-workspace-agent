@@ -1274,11 +1274,13 @@ function updateBadges() {
 }
 
 /** An answered agent question: lives in the Replied tab, never in the lists. */
-function isReplied(n) { return n.kind === 'question' && n.status === 'answered'; }
+function isReplied(n) {
+  return (n.kind === 'question' && n.status === 'answered') || (n.kind === 'alert' && n.status === 'dismissed');
+}
 
 function repliedMatches(n, q) {
   const a = n.answered || {};
-  const hay = [n.id, n.id.replace(/^hq:/, ''), n.body, n.replies.map((r) => r.text).join(' '),
+  const hay = [n.id, n.id.replace(/^(hq|esc):/, ''), n.title, n.body, n.replies.map((r) => r.text).join(' '),
     a.by, a.via, n.from_agent].join('\n').toLowerCase();
   return hay.includes(q);
 }
@@ -1384,7 +1386,12 @@ function noteHtml(n) {
             <span>${md(r.text)}</span>
           </div>`).join('')}</div>` : ''}
 
-        ${canReply && n.state === 'open' ? `
+        ${n.kind === 'alert' && n.state === 'open' ? `
+          <div class="note-foot" style="margin-top:12px">
+            <span class="spacer"></span>
+            <button class="btn btn--ghost btn--sm" data-dismiss>Dismiss</button>
+            ${jump}
+          </div>` : canReply && n.state === 'open' ? `
           <div class="note-reply">
             ${n.suggestions?.length ? `<div class="sugg">${n.suggestions.map((s) => `
               <button class="sugg-btn" data-sugg="${esc(s)}">${esc(s)}</button>`).join('')}</div>` : ''}
@@ -1426,6 +1433,7 @@ function wireNotes(root) {
         ta.value = b.dataset.sugg; sync(); ta.focus();
       });
     }
+    $$('[data-dismiss]', card).forEach((b) => b.onclick = () => dismissAlert(id));
     $$('[data-goto-agent]', card).forEach((b) => b.onclick = () => {
       closeDrawer(); openSheet(b.dataset.gotoAgent);
     });
@@ -1457,6 +1465,26 @@ async function replyTo(id, text) {
   n.status = 'answered';
   n.answered = { at: Date.now() / 1000, via: 'workspace-agent', by: null };
   toast(`Answer sent — ${agentBy(n.from_agent)?.name ?? n.from_agent} is resuming`, 'ok');
+  renderSystem();
+  renderDrawer();
+  renderHeroStats();
+}
+
+/** Acknowledge a flow-escalation alert. Persisted server-side (workspace DB),
+    so it stays dismissed across reloads and for every viewer. */
+async function dismissAlert(id) {
+  const n = S.notifs.find((x) => x.id === id);
+  if (!n || n.kind !== 'alert') return;
+  try {
+    await api(`notifications/${encodeURIComponent(id)}/dismiss`, { method: 'POST' });
+  } catch (err) {
+    toast(`Could not dismiss: ${err.message}`, 'err');
+    return;
+  }
+  n.state = 'resolved';
+  n.status = 'dismissed';
+  n.answered = { at: Date.now() / 1000, via: 'dismissed', by: null };
+  toast('Alert dismissed', 'ok');
   renderSystem();
   renderDrawer();
   renderHeroStats();

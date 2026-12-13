@@ -146,7 +146,7 @@ def build_routes(
         # first paint, not fill in a few seconds later.
         notes = await guarded(notifications_mod.build_questions(base, token))
         data["notifications"] = sorted(
-            notes["notifications"] + _escalations(rail), key=lambda n: n["at"], reverse=True
+            notes["notifications"] + _escalations(rail, st), key=lambda n: n["at"], reverse=True
         )
         data["stats"]["needs_you"] = sum(
             1
@@ -192,6 +192,22 @@ def build_routes(
         except notifications_mod.AnswerRefused as exc:
             raise HTTPException(status_code=exc.status, detail=exc.detail) from None
 
+    @app.post("/api/notifications/{note_id}/dismiss")
+    async def notification_dismiss(note_id: str, request: Request) -> dict:
+        """Acknowledge a flow-escalation alert (``esc:<run id>``), persisted in
+        the workspace DB so it survives reload and is shared by every viewer
+        of this workspace. Questions are not dismissable (answer them). Needs
+        a signed-in person, same 404 as the reply route otherwise."""
+        kind, _, run_id = note_id.partition(":")
+        if kind != "esc" or not run_id or len(run_id) > 128:
+            raise HTTPException(status_code=400, detail="this notice cannot be dismissed")
+        if not _viewer_token(request):
+            raise HTTPException(status_code=404, detail="not found")
+        claims = request.scope.get("aw_identity")
+        by = str(claims.get("sub")) if isinstance(claims, dict) and claims.get("sub") else None
+        st.dismiss_alert(run_id, by)
+        return {"ok": True}
+
     # ---- sessions rail -------------------------------------------------
 
     @app.get("/api/sessions")
@@ -205,7 +221,7 @@ def build_routes(
         """
         base, token = creds()
         rail = await guarded(sessions_mod.build_rail(base, token, st, full=full))
-        rail["escalations"] = _escalations(rail)
+        rail["escalations"] = _escalations(rail, st)
         rail.pop("flagged_runs", None)
         return rail
 
@@ -309,8 +325,8 @@ def build_routes(
     return app
 
 
-def _escalations(rail: dict) -> list[dict]:
-    return notifications_mod.escalations(rail.get("flagged_runs") or [])
+def _escalations(rail: dict, st: Store) -> list[dict]:
+    return notifications_mod.escalations(rail.get("flagged_runs") or [], st.dismissed_alerts())
 
 
 async def _agent_for(base: str, token: str, store: Store, session_id: str) -> str:

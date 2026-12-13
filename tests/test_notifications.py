@@ -23,6 +23,7 @@ sys.path.insert(0, str(ROOT))
 from workspace_agent_app import ap_client  # noqa: E402
 from workspace_agent_app import notifications as notes  # noqa: E402
 from workspace_agent_app import routes as routes_mod  # noqa: E402
+from workspace_agent_app.store import Store  # noqa: E402
 
 
 def question(**extra):
@@ -471,3 +472,48 @@ def test_answered_question_carries_replied_metadata():
     assert done["state"] == "resolved"
     assert done["answered"]["via"] == "telegram" and done["answered"]["by"] == "u1"
     assert done["answered"]["at"] and done["replies"][0]["at"] == done["answered"]["at"]
+
+
+def test_dismissed_escalation_is_resolved_and_carries_who_when():
+    run = {"id": "r1", "source_slug": "coder", "started_at": "2026-12-13T10:00:00Z"}
+    open_note = notes.escalations([run], {})[0]
+    assert open_note["state"] == "open" and open_note["status"] == "open"
+    done = notes.escalations([run], {"r1": {"at": 9.0, "by": "7"}})[0]
+    assert done["state"] == "resolved" and done["status"] == "dismissed"
+    assert done["answered"] == {"at": 9.0, "via": "dismissed", "by": "7"}
+    other = notes.escalations([run], {"r2": {"at": 9.0, "by": None}})[0]
+    assert other["state"] == "open"
+
+
+class _MemStore(Store):
+    def __init__(self):
+        super().__init__(None)
+        self.d = {}
+
+    def dismiss_alert(self, run_id, by=None):
+        self.d.setdefault(run_id, {"at": 1.0, "by": by})
+
+    def dismissed_alerts(self):
+        return dict(self.d)
+
+
+def test_dismiss_route_persists_and_rail_reflects_it(monkeypatch):
+    st = _MemStore()
+    app = routes_mod.build_routes(lambda: ("http://ap", "platform"), st)
+    c = TestClient(_Identity(app, {"sub": "7"}))
+    r = c.post("/api/notifications/esc:r1/dismiss", headers={"Authorization": "Bearer t"})
+    assert r.status_code == 200 and st.d == {"r1": {"at": 1.0, "by": "7"}}
+    flagged = [{"id": "r1", "source_slug": "coder", "started_at": "2026-12-13T10:00:00Z"}]
+    assert routes_mod._escalations({"flagged_runs": flagged}, st)[0]["status"] == "dismissed"
+
+
+def test_dismiss_route_refuses_questions_and_non_people():
+    st = _MemStore()
+    app = routes_mod.build_routes(lambda: ("http://ap", "platform"), st)
+    c = TestClient(_Identity(app, {"sub": "7"}))
+    assert c.post("/api/notifications/hq:q1/dismiss", headers={"Authorization": "Bearer t"}).status_code == 400
+    for claims in (None, {"api_key": True}, {"scoped": True}):
+        c = TestClient(_Identity(app, claims))
+        r = c.post("/api/notifications/esc:r1/dismiss", headers={"Authorization": "Bearer t"})
+        assert r.status_code == 404
+    assert st.d == {}

@@ -182,17 +182,19 @@ def shape_question(q: dict) -> dict:
     }
 
 
-def shape_escalation(run: dict) -> dict:
+def shape_escalation(run: dict, dismissed: dict | None = None) -> dict:
     agent = run.get("source_slug") or "unknown"
     body = _preview(sessions_mod.run_prompt(run)) or "A flow run needs a human decision."
+    d = (dismissed or {}).get(run.get("id"))
     return {
         "id": f"esc:{run.get('id')}",
         "kind": "alert",
+        "status": "dismissed" if d else "open",
         "from_agent": agent,
         "title": "Flow needs a human",
         "body": body,
         "severity": "critical",
-        "state": "open",
+        "state": "resolved" if d else "open",
         "at": sessions_mod.epoch(run.get("started_at")),
         "context": {
             "run": run.get("id"),
@@ -201,6 +203,7 @@ def shape_escalation(run: dict) -> dict:
         },
         "replies": [],
         "suggestions": [],
+        "answered": {"at": d["at"], "via": "dismissed", "by": d.get("by")} if d else None,
     }
 
 
@@ -220,8 +223,9 @@ async def build_questions(base: str, token: str) -> dict:
     return {"notifications": notes}
 
 
-def escalations(flagged: list[dict]) -> list[dict]:
-    """Shape the rail's flagged runs, newest first."""
-    notes = [shape_escalation(r) for r in flagged]
+def escalations(flagged: list[dict], dismissed: dict | None = None) -> list[dict]:
+    """Shape the rail's flagged runs, newest first. ``dismissed`` (run id ->
+    {at, by}, from the store) turns an acknowledged alert into a resolved one."""
+    notes = [shape_escalation(r, dismissed) for r in flagged]
     notes.sort(key=lambda n: n["at"], reverse=True)
     return notes

@@ -64,7 +64,7 @@ def test_both_table_names_carry_the_enforced_app_prefix():
 def test_ensure_tables_creates_both():
     db = FakeDb()
     Store(db).ensure_tables()
-    assert [n for n, _ in db.created] == [SESSION_META, APP_DISPATCH, store_mod.APP_QUEUE]
+    assert [n for n, _ in db.created] == [SESSION_META, APP_DISPATCH, store_mod.APP_QUEUE, store_mod.ALERT_DISMISSED]
     cols = dict(db.created)
     assert "session_id        TEXT PRIMARY KEY" in cols[SESSION_META]
     assert "run_id      TEXT PRIMARY KEY" in cols[APP_DISPATCH]
@@ -223,3 +223,21 @@ def test_the_column_list_matches_the_ddl():
         if line.strip()
     }
     assert ddl_names == {"session_id", *store_mod._META_FIELDS}
+
+
+def test_dismiss_alert_is_an_idempotent_insert_and_reads_back():
+    db = FakeDb({store_mod.ALERT_DISMISSED: [("r1", 5.0, "7")]})
+    st = Store(db)
+    st.dismiss_alert("r1", "7")
+    name, sql, params = db.last()
+    assert name == store_mod.ALERT_DISMISSED
+    assert "ON CONFLICT (run_id) DO NOTHING" in sql
+    assert params["run_id"] == "r1" and params["by"] == "7"
+    assert st.dismissed_alerts() == {"r1": {"at": 5.0, "by": "7"}}
+    assert store_mod.ALERT_DISMISSED.startswith("app__workspace-agent__")
+
+
+def test_dismiss_alert_without_a_db_is_a_noop():
+    st = Store(None)
+    st.dismiss_alert("r1")
+    assert st.dismissed_alerts() == {}

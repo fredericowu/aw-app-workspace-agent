@@ -63,6 +63,7 @@ log = logging.getLogger("aw_apps.workspace_agent.store")
 SESSION_META = "app__workspace-agent__session_meta"
 APP_DISPATCH = "app__workspace-agent__app_dispatch"
 APP_QUEUE = "app__workspace-agent__app_queue"
+ALERT_DISMISSED = "app__workspace-agent__alert_dismissed"
 
 #: A message that fails to dispatch this many times is parked as ``failed``
 #: (visible and dismissable in the thread) instead of retrying forever.
@@ -117,6 +118,12 @@ _APP_QUEUE_COLUMNS = """
     run_id      TEXT,
     attempts    INTEGER NOT NULL DEFAULT 0,
     error       TEXT
+"""
+
+_ALERT_DISMISSED_COLUMNS = """
+    run_id        TEXT PRIMARY KEY,
+    dismissed_at  DOUBLE PRECISION NOT NULL,
+    dismissed_by  TEXT
 """
 
 _QUEUE_FIELDS = (
@@ -192,10 +199,12 @@ class Store:
         self.db.create(SESSION_META, _SESSION_META_COLUMNS)
         self.db.create(APP_DISPATCH, _APP_DISPATCH_COLUMNS)
         self.db.create(APP_QUEUE, _APP_QUEUE_COLUMNS)
+        self.db.create(ALERT_DISMISSED, _ALERT_DISMISSED_COLUMNS)
         for name, columns_sql in (
             (SESSION_META, _SESSION_META_COLUMNS),
             (APP_DISPATCH, _APP_DISPATCH_COLUMNS),
             (APP_QUEUE, _APP_QUEUE_COLUMNS),
+            (ALERT_DISMISSED, _ALERT_DISMISSED_COLUMNS),
         ):
             for line in columns_sql.strip().splitlines():
                 col = line.strip().rstrip(",")
@@ -247,6 +256,29 @@ class Store:
             raise ValueError(f"not a toggleable column: {column!r}")
         self.upsert_meta(session_id, **{column: value})
         return value
+
+    # ---- alert_dismissed ----------------------------------------------
+
+    def dismiss_alert(self, run_id: str, by: str | None = None) -> None:
+        """Acknowledge a flow-escalation alert (keyed on its run id). Idempotent:
+        the first dismissal keeps its timestamp/author."""
+        if self.db is None:
+            return
+        self.db.execute(
+            ALERT_DISMISSED,
+            "INSERT INTO {table} (run_id, dismissed_at, dismissed_by) "
+            "VALUES (:run_id, :at, :by) ON CONFLICT (run_id) DO NOTHING",
+            {"run_id": run_id, "at": time.time(), "by": by},
+        )
+
+    def dismissed_alerts(self) -> dict[str, dict]:
+        """run_id -> {at, by} for every dismissed alert in this workspace."""
+        if self.db is None:
+            return {}
+        rows = self.db.execute(
+            ALERT_DISMISSED, "SELECT run_id, dismissed_at, dismissed_by FROM {table}"
+        )
+        return {r[0]: {"at": r[1], "by": r[2]} for r in rows}
 
     # ---- app_dispatch -------------------------------------------------
 
