@@ -592,7 +592,10 @@ def test_dismiss_unreachable_platform_is_an_ap_error(monkeypatch):
         asyncio.run(notes.dismiss_question("http://ap", "platform", "q1"))
 
 
-@pytest.mark.parametrize("content", [b"not json", b"[1]"])
+@pytest.mark.parametrize(
+    "content",
+    [b"not json", b"[1]", b'{"dismissed": "q10"}', b'{"dismissed": true}', b"{}"],
+)
 def test_dismiss_bad_platform_body_is_an_ap_error(monkeypatch, content):
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/api/human-questions":
