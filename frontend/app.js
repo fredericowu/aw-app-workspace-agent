@@ -51,6 +51,7 @@ const S = {
   agents: [],
   sessions: [],
   notifs: [],
+  dismissedIds: new Set(),   // questions dismissed this session (guards stale polls)
   stats: {},
   ticker: [],
   workspace: {},
@@ -1427,7 +1428,19 @@ function wireNotes(root) {
         ta.value = b.dataset.sugg; sync(); ta.focus();
       });
     }
-    $$('[data-dismiss]', card).forEach((b) => b.onclick = () => dismissNote(id, b));
+    $$('[data-dismiss]', card).forEach((b) => b.onclick = () => {
+      const n = S.notifs.find((x) => x.id === id);
+      // A card-bound question also moves its card Need Human -> Backlog (and
+      // the platform comments on it). Say so and ask once, inline: a modal
+      // confirm() is not reliable inside the app's iframe.
+      if (n?.context?.card && b.dataset.armed !== '1') {
+        b.dataset.armed = '1';
+        b.textContent = 'Confirm: also moves its card to Backlog';
+        b.classList.add('btn--danger');
+        return;
+      }
+      dismissNote(id, b);
+    });
     $$('[data-goto-agent]', card).forEach((b) => b.onclick = () => {
       closeDrawer(); openSheet(b.dataset.gotoAgent);
     });
@@ -1464,6 +1477,12 @@ async function replyTo(id, text) {
   renderHeroStats();
 }
 
+function closeDismissed(n) {
+  n.state = 'resolved';
+  n.status = 'cancelled';
+  n.suggestions = [];
+}
+
 /** Dismiss an agent question without answering. The platform closes it
     (status cancelled) so it stays gone after a reload; only on success does
     it leave Needs you / Questions locally. */
@@ -1478,9 +1497,12 @@ async function dismissNote(id, btn) {
     toast(`Could not dismiss: ${err.message}`, 'err');
     return;
   }
-  n.state = 'resolved';
-  n.status = 'cancelled';
-  n.suggestions = [];
+  // The 15s poll may have swapped the entry object while the POST was in
+  // flight, and a poll response fetched before the dismissal can still land
+  // after it: re-find by id and remember the id so mergeNotes keeps it closed.
+  S.dismissedIds.add(id);
+  const cur = S.notifs.find((x) => x.id === id);
+  if (cur) closeDismissed(cur);
   toast('Question dismissed', 'ok');
   renderSystem();
   renderDrawer();
@@ -1886,7 +1908,10 @@ function mergeNotes(fresh, prefix) {
   const merged = fresh.map((f) => {
     const cur = mine.get(f.id);
     mine.delete(f.id);
-    return cur ? { ...cur, ...f } : f;
+    const out = cur ? { ...cur, ...f } : f;
+    // A stale poll response must not reopen a question dismissed meanwhile.
+    if (S.dismissedIds.has(out.id) && out.status === 'pending') closeDismissed(out);
+    return out;
   });
   // An escalation that dropped out of the sweep resolved itself (its
   // `flow_needs_human` flag cleared) — keep it, marked resolved, rather than

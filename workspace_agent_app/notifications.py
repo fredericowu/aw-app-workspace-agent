@@ -172,9 +172,11 @@ async def dismiss_question(base: str, token: str, question_id: str) -> dict:
     if resp.status_code != 200:
         raise ap_client.APError(f"the platform refused the dismissal ({resp.status_code})")
     try:
-        dismissed = resp.json().get("dismissed") or []
+        dismissed = resp.json().get("dismissed")
     except (ValueError, AttributeError):
         raise ap_client.APError("bad response from the platform") from None
+    if not isinstance(dismissed, list) or not all(isinstance(i, str) for i in dismissed):
+        raise ap_client.APError("bad response from the platform")
     if question_id not in dismissed:
         raise AnswerRefused(409, "question already closed")
     return {"ok": True}
