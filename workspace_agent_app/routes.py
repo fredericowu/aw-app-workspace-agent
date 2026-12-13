@@ -192,6 +192,22 @@ def build_routes(
         except notifications_mod.AnswerRefused as exc:
             raise HTTPException(status_code=exc.status, detail=exc.detail) from None
 
+    @app.post("/api/notifications/{note_id}/dismiss")
+    async def notification_dismiss(note_id: str, request: Request) -> dict:
+        """Dismiss a pending agent QUESTION (``hq:<id>``) without answering.
+        Needs a signed-in person, like the reply route: no viewer identity is
+        the same 404 as a foreign question. Flow escalations have no dismiss."""
+        base, token = creds()
+        kind, _, question_id = note_id.partition(":")
+        if kind != "hq" or not question_id:
+            raise HTTPException(status_code=400, detail="this notice cannot be dismissed")
+        if not _viewer_token(request):
+            raise HTTPException(status_code=404, detail="not found")
+        try:
+            return await guarded(notifications_mod.dismiss_question(base, token, question_id))
+        except notifications_mod.AnswerRefused as exc:
+            raise HTTPException(status_code=exc.status, detail=exc.detail) from None
+
     # ---- sessions rail -------------------------------------------------
 
     @app.get("/api/sessions")

@@ -471,3 +471,135 @@ def test_answered_question_carries_replied_metadata():
     assert done["state"] == "resolved"
     assert done["answered"]["via"] == "telegram" and done["answered"]["by"] == "u1"
     assert done["answered"]["at"] and done["replies"][0]["at"] == done["answered"]["at"]
+
+
+# ---- dismiss an agent question --------------------------------------------
+
+
+def _dismiss_handler(seen, pending_ids=("q1",), dismissed=("q1",), status=200):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/human-questions":
+            seen["list"] = request.url.query.decode()
+            return httpx.Response(200, json=[question(id=i) for i in pending_ids])
+        seen["path"] = request.url.path
+        seen["auth"] = request.headers["authorization"]
+        seen["body"] = httpx.Response(200, content=request.read()).json()
+        return httpx.Response(status, json={"ok": True, "dismissed": list(dismissed)})
+
+    return handler
+
+
+def test_dismiss_posts_the_one_id_to_the_platform_dismiss_route(monkeypatch):
+    seen = {}
+    _PatchedClient.handler = staticmethod(_dismiss_handler(seen))
+    monkeypatch.setattr(httpx, "AsyncClient", _PatchedClient)
+    assert asyncio.run(notes.dismiss_question("http://ap", "platform", "q1")) == {"ok": True}
+    assert "status=pending" in seen["list"]
+    assert seen["path"] == "/api/human-questions/dismiss"
+    assert seen["auth"] == "Bearer platform"
+    assert seen["body"] == {"ids": ["q1"]}
+
+
+def test_dismiss_unknown_or_not_pending_id_never_reaches_the_dismiss_route(monkeypatch):
+    seen = {}
+    _PatchedClient.handler = staticmethod(_dismiss_handler(seen, pending_ids=("other",)))
+    monkeypatch.setattr(httpx, "AsyncClient", _PatchedClient)
+    with pytest.raises(notes.AnswerRefused) as e:
+        asyncio.run(notes.dismiss_question("http://ap", "platform", "q1"))
+    assert e.value.status == 404 and "path" not in seen
+
+
+def test_dismiss_lost_race_is_409(monkeypatch):
+    seen = {}
+    _PatchedClient.handler = staticmethod(_dismiss_handler(seen, dismissed=()))
+    monkeypatch.setattr(httpx, "AsyncClient", _PatchedClient)
+    with pytest.raises(notes.AnswerRefused) as e:
+        asyncio.run(notes.dismiss_question("http://ap", "platform", "q1"))
+    assert e.value.status == 409
+
+
+@pytest.mark.parametrize("up,status", [(404, 404), (403, 404), (401, 404)])
+def test_dismiss_maps_platform_denials_to_fixed_404(monkeypatch, up, status):
+    _PatchedClient.handler = staticmethod(_dismiss_handler({}, status=up))
+    monkeypatch.setattr(httpx, "AsyncClient", _PatchedClient)
+    with pytest.raises(notes.AnswerRefused) as e:
+        asyncio.run(notes.dismiss_question("http://ap", "platform", "q1"))
+    assert (e.value.status, e.value.detail) == (status, "not found")
+
+
+def test_dismiss_platform_error_is_an_ap_error(monkeypatch):
+    _PatchedClient.handler = staticmethod(_dismiss_handler({}, status=500))
+    monkeypatch.setattr(httpx, "AsyncClient", _PatchedClient)
+    with pytest.raises(ap_client.APError):
+        asyncio.run(notes.dismiss_question("http://ap", "platform", "q1"))
+
+
+def test_cancelled_question_is_resolved_and_not_replied():
+    n = notes.shape_question(question(status="cancelled"))
+    assert n["state"] == "resolved" and n["status"] == "cancelled"
+    assert n["suggestions"] == [] and n["replies"] == []
+
+
+def test_dismiss_route_calls_dismiss_as_a_person(monkeypatch):
+    seen = {}
+
+    async def fake(base, token, qid):
+        seen.update(token=token, qid=qid)
+        return {"ok": True}
+
+    monkeypatch.setattr(notes, "dismiss_question", fake)
+    r = viewer_client({"sub": "7"}).post(
+        "/api/notifications/hq:q1/dismiss", headers={"Authorization": "Bearer viewer-jwt"}
+    )
+    assert r.status_code == 200 and r.json() == {"ok": True}
+    assert seen == {"token": "platform", "qid": "q1"}
+
+
+@pytest.mark.parametrize("claims", [None, {"api_key": True}, {"scoped": True}, "x"])
+def test_dismiss_route_without_a_person_is_404_and_never_calls_upstream(monkeypatch, claims):
+    async def boom(*a):
+        raise AssertionError("upstream must not be reached")
+
+    monkeypatch.setattr(notes, "dismiss_question", boom)
+    r = viewer_client(claims).post(
+        "/api/notifications/hq:q1/dismiss", headers={"Authorization": "Bearer t"}
+    )
+    assert r.status_code == 404 and r.json() == {"detail": "not found"}
+
+
+def test_dismiss_route_refusal_passes_through_and_escalations_cannot_be_dismissed(monkeypatch):
+    async def refuse(*a):
+        raise notes.AnswerRefused(409, "question already closed")
+
+    monkeypatch.setattr(notes, "dismiss_question", refuse)
+    c = viewer_client({"sub": "7"})
+    h = {"Authorization": "Bearer t"}
+    r = c.post("/api/notifications/hq:q1/dismiss", headers=h)
+    assert r.status_code == 409 and r.json() == {"detail": "question already closed"}
+    assert c.post("/api/notifications/esc:r9/dismiss", headers=h).status_code == 400
+    assert c.post("/api/notifications/hq:/dismiss", headers=h).status_code == 400
+
+
+def test_dismiss_unreachable_platform_is_an_ap_error(monkeypatch):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/human-questions":
+            return httpx.Response(200, json=[question()])
+        raise httpx.ConnectError("down")
+
+    _PatchedClient.handler = staticmethod(handler)
+    monkeypatch.setattr(httpx, "AsyncClient", _PatchedClient)
+    with pytest.raises(ap_client.APError):
+        asyncio.run(notes.dismiss_question("http://ap", "platform", "q1"))
+
+
+@pytest.mark.parametrize("content", [b"not json", b"[1]"])
+def test_dismiss_bad_platform_body_is_an_ap_error(monkeypatch, content):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/human-questions":
+            return httpx.Response(200, json=[question()])
+        return httpx.Response(200, content=content)
+
+    _PatchedClient.handler = staticmethod(handler)
+    monkeypatch.setattr(httpx, "AsyncClient", _PatchedClient)
+    with pytest.raises(ap_client.APError):
+        asyncio.run(notes.dismiss_question("http://ap", "platform", "q1"))

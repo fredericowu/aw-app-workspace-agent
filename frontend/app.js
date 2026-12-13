@@ -22,7 +22,7 @@
    RELATIVE fetch paths ("api/...") — this app's own backend serves the page
    at its mount root, so those resolve under /api/apps/workspace-agent/api/*.
    System's two feeds (agent questions, flow escalations) are read-only past
-   the single inline-reply action: replying to a question is the only write,
+   the inline-reply and Dismiss actions on a question (the only writes);
    and it resumes the real asking run server-side — this app cannot observe
    that resume, only that the platform accepted the answer (see replyTo).
 
@@ -1361,7 +1361,7 @@ function noteHtml(n) {
           <div class="note-title">${esc(n.title)}</div>
           <div class="note-sub">
             <span class="tag">${NOTE_KIND_LABEL[n.kind]}</span>
-            ${n.state === 'resolved' ? '<span class="tag tag--ok">resolved</span>' : ''}
+            ${n.state === 'resolved' ? `<span class="tag tag--ok">${n.status === 'cancelled' ? 'dismissed' : 'resolved'}</span>` : ''}
             ${n.answered?.via ? `<span class="tag">via ${esc(n.answered.via)}</span>` : ''}
             ${n.answered?.by ? `<span class="tag">by ${esc(n.answered.by)}</span>` : ''}
             ${n.answered?.at ? `<span class="tag">answered ${agoPhrase(n.answered.at)}</span>` : ''}
@@ -1393,6 +1393,7 @@ function noteHtml(n) {
               <button class="btn btn--primary btn--sm" data-send-reply disabled>Send</button>
             </div>
             <div class="note-foot">
+              <button class="btn btn--ghost btn--sm" data-dismiss title="Close this question without answering">Dismiss</button>
               <span class="spacer"></span>
               ${jump}
             </div>
@@ -1426,6 +1427,7 @@ function wireNotes(root) {
         ta.value = b.dataset.sugg; sync(); ta.focus();
       });
     }
+    $$('[data-dismiss]', card).forEach((b) => b.onclick = () => dismissNote(id, b));
     $$('[data-goto-agent]', card).forEach((b) => b.onclick = () => {
       closeDrawer(); openSheet(b.dataset.gotoAgent);
     });
@@ -1457,6 +1459,29 @@ async function replyTo(id, text) {
   n.status = 'answered';
   n.answered = { at: Date.now() / 1000, via: 'workspace-agent', by: null };
   toast(`Answer sent — ${agentBy(n.from_agent)?.name ?? n.from_agent} is resuming`, 'ok');
+  renderSystem();
+  renderDrawer();
+  renderHeroStats();
+}
+
+/** Dismiss an agent question without answering. The platform closes it
+    (status cancelled) so it stays gone after a reload; only on success does
+    it leave Needs you / Questions locally. */
+async function dismissNote(id, btn) {
+  const n = S.notifs.find((x) => x.id === id);
+  if (!n || n.state !== 'open') return;
+  if (btn) btn.disabled = true;
+  try {
+    await api(`notifications/${id}/dismiss`, { method: 'POST' });
+  } catch (err) {
+    if (btn) btn.disabled = false;
+    toast(`Could not dismiss: ${err.message}`, 'err');
+    return;
+  }
+  n.state = 'resolved';
+  n.status = 'cancelled';
+  n.suggestions = [];
+  toast('Question dismissed', 'ok');
   renderSystem();
   renderDrawer();
   renderHeroStats();
