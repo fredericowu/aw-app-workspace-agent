@@ -51,7 +51,7 @@ const S = {
   agents: [],
   sessions: [],
   notifs: [],
-  armedDismissId: null,      // card-bound question whose Dismiss awaits its 2nd click (survives poll re-renders)
+  armedDismissIds: new Set(),  // card-bound questions whose Dismiss awaits its 2nd click (survives poll re-renders)
   dismissedIds: new Set(),   // questions dismissed this session (guards stale polls)
   stats: {},
   ticker: [],
@@ -1395,7 +1395,7 @@ function noteHtml(n) {
               <button class="btn btn--primary btn--sm" data-send-reply disabled>Send</button>
             </div>
             <div class="note-foot">
-              ${S.armedDismissId === n.id
+              ${S.armedDismissIds.has(n.id)
                 ? `<button class="btn btn--ghost btn--sm btn--danger" data-dismiss data-armed="1" title="Close this question without answering">${DISMISS_CONFIRM}</button>`
                 : `<button class="btn btn--ghost btn--sm" data-dismiss title="Close this question without answering">Dismiss</button>`}
               <span class="spacer"></span>
@@ -1438,8 +1438,8 @@ function wireNotes(root) {
       // A card-bound question also moves its card Need Human -> Backlog (and
       // the platform comments on it). Say so and ask once, inline: a modal
       // confirm() is not reliable inside the app's iframe.
-      if (n?.context?.card && S.armedDismissId !== id) {
-        S.armedDismissId = id;
+      if (n?.context?.card && !S.armedDismissIds.has(id)) {
+        S.armedDismissIds.add(id);
         b.dataset.armed = '1';
         b.textContent = DISMISS_CONFIRM;
         b.classList.add('btn--danger');
@@ -1495,12 +1495,17 @@ function closeDismissed(n) {
 async function dismissNote(id, btn) {
   const n = S.notifs.find((x) => x.id === id);
   if (!n || n.state !== 'open') return;
-  S.armedDismissId = null;
+  S.armedDismissIds.delete(id);
   if (btn) btn.disabled = true;
   try {
     await api(`notifications/${id}/dismiss`, { method: 'POST' });
   } catch (err) {
-    if (btn) btn.disabled = false;
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = 'Dismiss';
+      btn.classList.remove('btn--danger');
+      delete btn.dataset.armed;
+    }
     toast(`Could not dismiss: ${err.message}`, 'err');
     return;
   }
