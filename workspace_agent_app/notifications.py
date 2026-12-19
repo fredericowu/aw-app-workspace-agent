@@ -376,6 +376,7 @@ QUESTION_CHECK_LIMIT = 20
 QUESTION_CHECK_CONCURRENCY = 4
 QUESTION_CHECK_BUDGET_S = 8.0
 QUESTION_CHECK_TIMEOUT_S = 4.0
+_q_cursor = [0]
 
 
 async def retire_cancelled_questions(notes: list[dict], base: str, token: str, st) -> list[dict]:
@@ -389,7 +390,11 @@ async def retire_cancelled_questions(notes: list[dict], base: str, token: str, s
         n for n in notes
         if n.get("kind") == "question" and n.get("state") == "open" and str(n.get("id", "")).startswith("hq:")
     ]
-    check = [n for n in todo if f"q:{n['id'][3:]}" not in retired][:QUESTION_CHECK_LIMIT]
+    pending = [n for n in todo if f"q:{n['id'][3:]}" not in retired]
+    # Rotate the bounded window across polls so older questions are reached.
+    start = _q_cursor[0] % len(pending) if pending else 0
+    check = (pending[start:] + pending[:start])[:QUESTION_CHECK_LIMIT]
+    _q_cursor[0] = start + len(check)
     if check:
         sem = asyncio.Semaphore(QUESTION_CHECK_CONCURRENCY)
 

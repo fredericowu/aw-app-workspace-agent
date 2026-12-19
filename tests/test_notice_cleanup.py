@@ -291,3 +291,23 @@ def test_slow_question_checks_hit_the_budget_and_keep_the_question(monkeypatch):
     st = Store(None)
     out = asyncio.run(notes.retire_cancelled_questions([q()], "http://ap", "t", st))
     assert out[0]["state"] == "open" and st.retired() == {}
+
+
+def test_question_window_rotates_so_older_cancelled_one_is_reached(monkeypatch):
+    monkeypatch.setattr(notes, "_q_cursor", [0])
+    monkeypatch.setattr(notes, "QUESTION_CHECK_LIMIT", 2)
+    qs = [q(f"hq:{i}") if False else q() for i in range(3)]
+    for i, n in enumerate(qs):
+        n["id"] = f"hq:{i}"
+        n["context"] = {"run": f"r{i}", "session": "s"}
+    seen = []
+
+    async def dead(client, base, token, ctx):
+        seen.append(ctx["run"])
+        return ctx["run"] == "r2"
+
+    monkeypatch.setattr(notes, "_confirmed_dead", dead)
+    st = Store(None)
+    for _ in range(2):
+        asyncio.run(notes.retire_cancelled_questions(qs, "http://ap", "t", st))
+    assert "q:2" in st.retired()
