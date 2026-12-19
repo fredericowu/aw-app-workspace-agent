@@ -1,0 +1,180 @@
+"""Needs-you layers 1+2: group flagged runs per card, retire what is moot.
+
+Run: python -m pytest tests/test_notice_cleanup.py -q
+"""
+
+from __future__ import annotations
+
+import asyncio
+import sys
+from pathlib import Path
+
+import httpx
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from workspace_agent_app import cards as cards_mod  # noqa: E402
+from workspace_agent_app import notifications as notes  # noqa: E402
+from workspace_agent_app.store import Store  # noqa: E402
+
+
+def run(rid, card=None, status="success", at="2026-12-19T10:00:00+00:00", **extra):
+    return {
+        "id": rid, "session_id": f"s-{rid}", "source_slug": "coder", "flow_needs_human": True,
+        "started_at": at, "status": status, "input": {"input": "x"}, "notion_task_id": card, **extra,
+    }
+
+
+class FakeReader:
+    def __init__(self, statuses):
+        self.statuses_map = statuses
+        self.calls = 0
+
+    async def statuses(self, cards):
+        self.calls += 1
+        return {c: self.statuses_map.get(c) for c in cards}
+
+
+def build(flagged, st, statuses):
+    return asyncio.run(notes.build_alerts(flagged, st, FakeReader(statuses)))
+
+
+def test_groups_runs_per_card_and_keeps_cardless_separate():
+    flagged = [
+        run("a1", "A", at="2026-12-19T10:00:00+00:00"),
+        run("a2", "A", status="running", at="2026-12-19T11:00:00+00:00"),
+        run("a3", "A", at="2026-12-19T09:00:00+00:00"),
+        run("b1", "B"),
+        run("c1"), run("c2"),
+    ]
+    out = build(flagged, Store(None), {"A": "In Progress", "B": "In Progress"})
+    ids = sorted(n["id"] for n in out)
+    assert ids == ["esc:c1", "esc:c2", "esc:card:A", "esc:card:B"]
+    a = next(n for n in out if n["id"] == "esc:card:A")
+    assert a["count"] == 3 and a["latest_state"] == "running" and a["context"]["run"] == "a2"
+    assert sum(1 for n in out if n["state"] == "open" and n["context"]["card"]) == 2  # 3 on A + 1 on B → 2
+
+
+@pytest.mark.parametrize("status", ["Done", "Ready to deploy", "Archived", " done "])
+def test_terminal_card_retires_with_reason_and_history(status):
+    st = Store(None)
+    out = build([run("a1", "A"), run("a2", "A")], st, {"A": status})
+    assert [n["state"] for n in out] == ["resolved"]
+    assert out[0]["retired"]["reason"] == f"card is {status}" and out[0]["count"] == 2
+    assert set(st.retired()) == {"run:a1", "run:a2"}
+
+
+def test_active_sibling_unknown_and_non_terminal_are_kept():
+    st = Store(None)
+    out = build([run("a1", "A"), run("a2", "A", status="running"), run("u1", "U"), run("p1", "P")],
+                st, {"A": "Done", "U": None, "P": "In Progress"})
+    by = {n["id"]: n for n in out}
+    assert by["esc:card:U"]["state"] == "open" and by["esc:card:P"]["state"] == "open"
+    assert by["esc:card:A"]["state"] == "open" and by["esc:card:A"]["count"] == 1  # a2 stays
+    assert set(st.retired()) == {"run:a1"}
+
+
+def test_repeated_refresh_is_idempotent_and_never_rewrites_history():
+    st = Store(None)
+    first = build([run("a1", "A")], st, {"A": "Done"})
+    at = st.retired()["run:a1"]["at"]
+    for _ in range(3):
+        again = build([run("a1", "A")], st, {"A": "Archived"})
+    assert again == first and st.retired()["run:a1"]["at"] == at
+    assert st.retired()["run:a1"]["reason"] == "card is Done"
+
+
+def test_fresh_escalation_after_reopening_is_a_new_open_row():
+    st = Store(None)
+    build([run("a1", "A")], st, {"A": "Done"})
+    out = build([run("a1", "A"), run("a9", "A", status="running", at="2026-12-20T10:00:00+00:00")],
+                st, {"A": "In Progress"})
+    by = {n["id"]: n for n in out}
+    assert by["esc:card:A"]["state"] == "open" and by["esc:card:A"]["context"]["run"] == "a9"
+    assert by["esc:card:A"]["count"] == 1
+    assert by["esc:card:A:retired:a1"]["state"] == "resolved"
+
+
+def test_card_lookup_failure_retires_nothing():
+    class Boom:
+        async def statuses(self, cards):
+            raise RuntimeError("down")
+
+    st = Store(None)
+    out = asyncio.run(notes.build_alerts([run("a1", "A")], st, Boom()))
+    assert out[0]["state"] == "open" and st.retired() == {}
+
+
+# ---- questions ----------------------------------------------------------
+
+def q(qid="q1", rid="r1", session="s1"):
+    return notes.shape_question({"id": qid, "run_id": rid, "session_id": session, "agent_slug": "x",
+                                 "question": "?", "created_at": "2026-12-19T10:00:00+00:00"})
+
+
+def fake_platform(monkeypatch, run_status, siblings=()):
+    methods = []
+
+    def handler(request):
+        methods.append(request.method)
+        if request.url.path == "/api/runs/r1":
+            return httpx.Response(404 if run_status is None else 200, json={"status": run_status})
+        if request.url.path == "/api/runs":
+            return httpx.Response(200, json=list(siblings))
+        return httpx.Response(404)
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda *a, **k: real(*a, transport=httpx.MockTransport(handler), **k))
+    return methods
+
+
+def retire_q(st):
+    return asyncio.run(notes.retire_cancelled_questions([q(), q("q2", "r2", "s2")], "http://ap", "t", st))
+
+
+def test_cancelled_run_retires_its_question_only_and_never_mutates(monkeypatch):
+    methods = fake_platform(monkeypatch, "cancelled", [{"status": "cancelled"}])
+    st = Store(None)
+    out = retire_q(st)
+    assert out[0]["state"] == "resolved" and out[0]["status"] == "retired"
+    assert out[0]["retired"]["reason"] == "asking run was cancelled" and out[0]["suggestions"] == []
+    assert out[1]["state"] == "open"  # r2 unknown (404) → kept
+    assert set(methods) == {"GET"}
+
+
+@pytest.mark.parametrize("status,sib", [
+    ("success", []),                      # session is waiting for this answer
+    ("running", []),
+    (None, []),                           # unknown run
+    ("cancelled", [{"status": "running"}]),  # active sibling in the same session
+])
+def test_waiting_active_and_unknown_questions_are_kept(monkeypatch, status, sib):
+    fake_platform(monkeypatch, status, sib)
+    out = retire_q(Store(None))
+    assert out[0]["state"] == "open" and out[0]["id"] == "hq:q1"
+
+
+# ---- card status reader ---------------------------------------------------
+
+def test_reader_unconfigured_is_unknown(monkeypatch):
+    monkeypatch.delenv(cards_mod.URL_VAR, raising=False)
+    monkeypatch.delenv(cards_mod.KEY_VAR, raising=False)
+    assert asyncio.run(cards_mod.CardStatusReader().statuses({"A"})) == {"A": None}
+
+
+def test_reader_parses_status_and_treats_errors_as_unknown(monkeypatch):
+    monkeypatch.setenv(cards_mod.URL_VAR, "http://ws")
+    monkeypatch.setenv(cards_mod.KEY_VAR, "k")
+
+    def handler(request):
+        card = request.url.params["page_id"]
+        assert request.headers["x-api-key"] == "k"
+        if card == "ok":
+            return httpx.Response(200, json={"Status": "Done", "QAStatus": "done"})
+        return httpx.Response(500)
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda *a, **k: real(*a, transport=httpx.MockTransport(handler), **k))
+    assert asyncio.run(cards_mod.CardStatusReader().statuses({"ok", "bad"})) == {"ok": "Done", "bad": None}
