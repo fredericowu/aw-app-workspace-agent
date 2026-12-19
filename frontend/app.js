@@ -1949,10 +1949,15 @@ function mergeNotes(fresh, prefix) {
 
 /** Agent questions, from the live platform. `status=all` upstream, so an
     answered question stays reachable under the Resolved filter. */
+let notifyInFlight = false;   // never stack a poll on a slow previous one
 async function refreshNotifications() {
-  let r;
-  try { r = await api('notifications'); } catch { return; }
-  mergeNotes(r.notifications, 'hq:');
+  if (notifyInFlight) return;
+  notifyInFlight = true;
+  try {
+    let r;
+    try { r = await api('notifications'); } catch { return; }
+    mergeNotes(r.notifications, 'hq:');
+  } finally { notifyInFlight = false; }
 }
 
 /* ==================================================================== WIRE */
