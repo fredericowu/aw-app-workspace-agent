@@ -178,3 +178,67 @@ def test_reader_parses_status_and_treats_errors_as_unknown(monkeypatch):
     real = httpx.AsyncClient
     monkeypatch.setattr(httpx, "AsyncClient", lambda *a, **k: real(*a, transport=httpx.MockTransport(handler), **k))
     assert asyncio.run(cards_mod.CardStatusReader().statuses({"ok", "bad"})) == {"ok": "Done", "bad": None}
+
+
+# ---- coverage of the remaining branches -----------------------------------
+
+def test_reader_caches_known_statuses_and_skips_the_network(monkeypatch):
+    monkeypatch.setenv(cards_mod.URL_VAR, "http://ws")
+    monkeypatch.setenv(cards_mod.KEY_VAR, "k")
+    hits = []
+
+    def handler(request):
+        hits.append(1)
+        return httpx.Response(200, json={"Status": "Done"})
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda *a, **k: real(*a, transport=httpx.MockTransport(handler), **k))
+    rd = cards_mod.CardStatusReader()
+    assert asyncio.run(rd.statuses({"A"})) == {"A": "Done"}
+    assert asyncio.run(rd.statuses({"A"})) == {"A": "Done"}
+    assert len(hits) == 1
+
+
+def test_reader_non_json_body_is_unknown(monkeypatch):
+    monkeypatch.setenv(cards_mod.URL_VAR, "http://ws")
+    monkeypatch.setenv(cards_mod.KEY_VAR, "k")
+    real = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda *a, **k: real(
+        *a, transport=httpx.MockTransport(lambda r: httpx.Response(200, content=b"nope")), **k))
+    assert asyncio.run(cards_mod.CardStatusReader().statuses({"A"})) == {"A": None}
+
+
+@pytest.mark.parametrize("body,want", [
+    (["x"], None),
+    ({"properties": {"Status": {"name": "Done"}}}, "Done"),
+    ({"Status": {"select": {"name": "Archived"}}}, "Archived"),
+    ({"Status": "  "}, None),
+])
+def test_status_of_shapes(body, want):
+    assert cards_mod._status_of(body) == want
+
+
+def test_retired_cardless_alert_is_listed_resolved_with_reason():
+    st = Store(None)
+    st.retire("run:c1", None, "manual")
+    out = notes.group_alerts([run("c1")], st.retired())
+    assert out[0]["state"] == "resolved" and out[0]["retired"]["reason"] == "manual"
+
+
+def test_question_without_a_run_is_kept():
+    n = q()
+    n["context"]["run"] = None
+    assert asyncio.run(notes._confirmed_dead("http://ap", "t", n["context"])) is False
+
+
+def test_store_retired_roundtrip_through_the_database():
+    from test_store import FakeDb
+    from workspace_agent_app import store as store_mod
+
+    db = FakeDb(rows={store_mod.RETIRED: [("run:a", "A", "card is Done", 5.0)]})
+    s = Store(db)
+    assert s.retired() == {"run:a": {"card": "A", "reason": "card is Done", "at": 5.0}}
+    s.retire("run:b", "B", "why")
+    name, sql, params = db.last()
+    assert name == store_mod.RETIRED and "ON CONFLICT (notice_key) DO NOTHING" in sql
+    assert params["k"] == "run:b" and params["reason"] == "why"
