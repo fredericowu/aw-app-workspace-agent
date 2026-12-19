@@ -189,13 +189,13 @@ def test_reader_caches_known_statuses_and_skips_the_network(monkeypatch):
 
     def handler(request):
         hits.append(1)
-        return httpx.Response(200, json={"Status": "Done"})
+        return httpx.Response(200, json={"Status": "In Progress"})
 
     real = httpx.AsyncClient
     monkeypatch.setattr(httpx, "AsyncClient", lambda *a, **k: real(*a, transport=httpx.MockTransport(handler), **k))
     rd = cards_mod.CardStatusReader()
-    assert asyncio.run(rd.statuses({"A"})) == {"A": "Done"}
-    assert asyncio.run(rd.statuses({"A"})) == {"A": "Done"}
+    assert asyncio.run(rd.statuses({"A"})) == {"A": "In Progress"}
+    assert asyncio.run(rd.statuses({"A"})) == {"A": "In Progress"}
     assert len(hits) == 1
 
 
@@ -228,7 +228,7 @@ def test_retired_cardless_alert_is_listed_resolved_with_reason():
 def test_question_without_a_run_is_kept():
     n = q()
     n["context"]["run"] = None
-    assert asyncio.run(notes._confirmed_dead("http://ap", "t", n["context"])) is False
+    assert asyncio.run(notes._confirmed_dead(None, "http://ap", "t", n["context"])) is False
 
 
 def test_store_retired_roundtrip_through_the_database():
@@ -242,3 +242,52 @@ def test_store_retired_roundtrip_through_the_database():
     name, sql, params = db.last()
     assert name == store_mod.RETIRED and "ON CONFLICT (notice_key) DO NOTHING" in sql
     assert params["k"] == "run:b" and params["reason"] == "why"
+
+
+def _mock(monkeypatch, handler):
+    real = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda *a, **k: real(*a, transport=httpx.MockTransport(handler), **k))
+
+
+def test_terminal_status_is_never_cached_so_a_reopened_card_is_seen(monkeypatch):
+    monkeypatch.setenv(cards_mod.URL_VAR, "http://ws")
+    monkeypatch.setenv(cards_mod.KEY_VAR, "k")
+    seq = iter(["Done", "In Progress"])
+    _mock(monkeypatch, lambda r: httpx.Response(200, json={"Status": next(seq)}))
+    rd = cards_mod.CardStatusReader()
+    assert asyncio.run(rd.statuses({"A"})) == {"A": "Done"}
+    assert asyncio.run(rd.statuses({"A"})) == {"A": "In Progress"}
+
+
+def test_request_budget_rotates_so_no_card_starves(monkeypatch):
+    monkeypatch.setenv(cards_mod.URL_VAR, "http://ws")
+    monkeypatch.setenv(cards_mod.KEY_VAR, "k")
+    monkeypatch.setattr(cards_mod, "MAX_REQUESTS", 2)
+    asked = []
+
+    def handler(request):
+        asked.append(request.url.params["page_id"])
+        return httpx.Response(200, json={"Status": "Done"})
+
+    _mock(monkeypatch, handler)
+    rd = cards_mod.CardStatusReader()
+    cards = {"a", "b", "c", "d", "e"}
+    seen = set()
+    for _ in range(3):
+        out = asyncio.run(rd.statuses(cards))
+        assert sum(1 for v in out.values() if v is None) == 3  # over budget = unknown, not skipped forever
+    seen = set(asked)
+    assert seen == cards
+
+
+def test_slow_question_checks_hit_the_budget_and_keep_the_question(monkeypatch):
+    monkeypatch.setattr(notes, "QUESTION_CHECK_BUDGET_S", 0.05)
+
+    async def slow(*a, **k):
+        await asyncio.sleep(1)
+        return True
+
+    monkeypatch.setattr(notes, "_confirmed_dead", slow)
+    st = Store(None)
+    out = asyncio.run(notes.retire_cancelled_questions([q()], "http://ap", "t", st))
+    assert out[0]["state"] == "open" and st.retired() == {}

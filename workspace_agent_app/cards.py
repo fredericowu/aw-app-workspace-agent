@@ -22,7 +22,8 @@ URL_VAR = "AW_WORKSPACE_API_URL"
 KEY_VAR = "AW_WORKSPACE_API_KEY"
 TTL_S = 60.0
 TIMEOUT_S = 8.0
-MAX_CARDS = 25
+#: Lookups per pass; the rest wait for the next pass (rotating), never skipped.
+MAX_REQUESTS = 25
 
 #: Card statuses after which a flow escalation on the card is moot.
 TERMINAL_CARD_STATUSES = frozenset({"done", "ready to deploy", "archived"})
@@ -35,6 +36,7 @@ def norm(status: str | None) -> str:
 class CardStatusReader:
     def __init__(self) -> None:
         self._cache: dict[str, tuple[float, str | None]] = {}
+        self._cursor = 0
 
     async def statuses(self, cards: set[str]) -> dict[str, str | None]:
         base = (os.environ.get(URL_VAR) or "").strip().rstrip("/")
@@ -42,7 +44,7 @@ class CardStatusReader:
         out: dict[str, str | None] = {}
         todo: list[str] = []
         now = time.monotonic()
-        for c in sorted(cards)[:MAX_CARDS]:
+        for c in sorted(cards):
             hit = self._cache.get(c)
             if hit and now - hit[0] < TTL_S:
                 out[c] = hit[1]
@@ -50,6 +52,12 @@ class CardStatusReader:
                 todo.append(c)
         if not todo:
             return out
+        # Budget applies to real requests only, rotating so no card starves.
+        start = self._cursor % len(todo)
+        todo = todo[start:] + todo[:start]
+        self._cursor += MAX_REQUESTS
+        out.update({c: None for c in todo[MAX_REQUESTS:]})
+        todo = todo[:MAX_REQUESTS]
         if not base or not key:
             return {**out, **{c: None for c in todo}}
         sem = asyncio.Semaphore(5)
@@ -71,7 +79,11 @@ class CardStatusReader:
         async with httpx.AsyncClient(timeout=TIMEOUT_S) as client:
             for c, st in await asyncio.gather(*(one(client, c) for c in todo)):
                 out[c] = st
-                if st is not None:  # an unknown is retried on the next pass
+                # Only a non-terminal status is cached: a terminal one is what
+                # retires a notice, so it is always re-read (a card reopened
+                # within the TTL must not retire its new escalation). Retired
+                # runs drop out of the lookup, so this stays bounded.
+                if st is not None and norm(st) not in TERMINAL_CARD_STATUSES:
                     self._cache[c] = (time.monotonic(), st)
         return out
 
