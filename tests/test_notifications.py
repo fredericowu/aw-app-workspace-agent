@@ -205,7 +205,9 @@ def test_rail_poll_carries_escalations_without_a_second_sweep(intercept):
 def test_notifications_poll_makes_no_runs_call_at_all(intercept):
     calls = _bootstrap_fakes(intercept)
     client().get("/api/notifications")
-    assert [c[1] for c in calls] == ["/api/human-questions"] * 2
+    # No runs SWEEP; the one open question costs a single-run lookup (retirement
+    # needs to confirm its run is not cancelled).
+    assert [c[1] for c in calls] == ["/api/human-questions"] * 2 + ["/api/runs/r1"]
 
 
 def _pending(**extra):

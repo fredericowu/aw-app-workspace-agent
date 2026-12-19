@@ -1364,6 +1364,9 @@ function noteHtml(n) {
           <div class="note-sub">
             <span class="tag">${NOTE_KIND_LABEL[n.kind]}</span>
             ${n.state === 'resolved' ? `<span class="tag tag--ok">${n.status === 'cancelled' ? 'dismissed' : 'resolved'}</span>` : ''}
+            ${n.count > 1 ? `<span class="tag" title="Flagged runs on this card">${n.count} runs</span>` : ''}
+            ${n.latest_state ? `<span class="tag" title="Latest run state">latest: ${esc(n.latest_state)}</span>` : ''}
+            ${n.retired ? `<span class="tag" title="Retired automatically; nothing was answered, resumed or moved">retired: ${esc(n.retired.reason || 'no longer needed')}${n.retired.at ? ` ${agoPhrase(n.retired.at)}` : ''}</span>` : ''}
             ${n.answered?.via ? `<span class="tag">via ${esc(n.answered.via)}</span>` : ''}
             ${n.answered?.by ? `<span class="tag">by ${esc(n.answered.by)}</span>` : ''}
             ${n.answered?.at ? `<span class="tag">answered ${agoPhrase(n.answered.at)}</span>` : ''}
@@ -1928,7 +1931,15 @@ function mergeNotes(fresh, prefix) {
   // An escalation that dropped out of the sweep resolved itself (its
   // `flow_needs_human` flag cleared) — keep it, marked resolved, rather than
   // vanishing a card the user may be mid-read on.
-  if (prefix === 'esc:') for (const n of mine.values()) merged.push({ ...n, state: 'resolved' });
+  // ...unless the server now lists the same card's retired history row, which
+  // replaces it (otherwise one retirement would show twice).
+  if (prefix === 'esc:') {
+    const hist = fresh.map((f) => f.id);
+    for (const n of mine.values()) {
+      if (hist.some((id) => id.startsWith(`${n.id}:retired:`))) continue;
+      merged.push({ ...n, state: 'resolved' });
+    }
+  }
   S.notifs = S.notifs.filter((n) => !n.id.startsWith(prefix)).concat(merged)
     .sort((a, b) => b.at - a.at);
   updateBadges();

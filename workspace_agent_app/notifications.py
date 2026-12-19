@@ -263,3 +263,154 @@ def escalations(flagged: list[dict]) -> list[dict]:
     notes = [shape_escalation(r) for r in flagged]
     notes.sort(key=lambda n: n["at"], reverse=True)
     return notes
+
+
+# ---- layers 1 + 2: group per card, retire what is moot -------------------
+
+#: Runs in these states are finished; anything else (or unknown) is live.
+_RUN_TERMINAL = sessions_mod.TERMINAL_STATUSES
+
+
+def _run_key(run_id) -> str:
+    return f"run:{run_id}"
+
+
+def _card(run: dict) -> str | None:
+    c = run.get("notion_task_id")
+    return c if isinstance(c, str) and c.strip() else None
+
+
+def plan_alert_retirements(flagged: list[dict], card_status: dict, retired: dict) -> list[tuple]:
+    """``(key, card, reason)`` for flagged runs whose card is Done / Ready to
+    deploy / Archived. Kept: runs already retired, runs on cards whose status
+    is unknown, and runs still active (an active sibling) — a run is only
+    moot once it has finished itself."""
+    from .cards import TERMINAL_CARD_STATUSES, norm
+
+    out = []
+    for r in flagged:
+        card, key = _card(r), _run_key(r.get("id"))
+        if not card or key in retired:
+            continue
+        st = card_status.get(card)
+        if norm(st) not in TERMINAL_CARD_STATUSES:
+            continue
+        if r.get("status") not in _RUN_TERMINAL:  # active or unknown run state
+            continue
+        out.append((key, card, f"card is {st}"))
+    return out
+
+
+def group_alerts(flagged: list[dict], retired: dict) -> list[dict]:
+    """One row per card, cardless escalations stay individual.
+
+    A card's open row carries the count of its still-open flagged runs, the
+    latest run's state and ``context.run`` = the newest run. Its retired runs
+    collapse into one resolved history row with the reason. After a retire, a
+    fresh flagged run on the same card is simply a run with no retirement, so
+    it opens a new row."""
+    notes: list[dict] = []
+    by_card: dict[str, list[dict]] = {}
+    for r in flagged:
+        card = _card(r)
+        if card:
+            by_card.setdefault(card, []).append(r)
+        else:
+            n = shape_escalation(r)
+            info = retired.get(_run_key(r.get("id")))
+            if info:
+                _mark_retired(n, info)
+            notes.append(n)
+    for card, runs in by_card.items():
+        runs.sort(key=lambda r: sessions_mod.epoch(r.get("started_at")), reverse=True)
+        live = [r for r in runs if _run_key(r.get("id")) not in retired]
+        gone = [r for r in runs if _run_key(r.get("id")) in retired]
+        if live:
+            n = shape_escalation(live[0])
+            n["id"] = f"esc:card:{card}"
+            n["count"] = len(live)
+            n["latest_state"] = live[0].get("status") or "unknown"
+            n["runs"] = [
+                {"id": r.get("id"), "status": r.get("status") or "unknown",
+                 "at": sessions_mod.epoch(r.get("started_at"))}
+                for r in live
+            ]
+            notes.append(n)
+        if gone:
+            n = shape_escalation(gone[0])
+            n["id"] = f"esc:card:{card}:retired:{gone[0].get('id')}"
+            n["count"] = len(gone)
+            n["latest_state"] = gone[0].get("status") or "unknown"
+            _mark_retired(n, retired[_run_key(gone[0].get("id"))])
+            notes.append(n)
+    notes.sort(key=lambda n: n["at"], reverse=True)
+    return notes
+
+
+def _mark_retired(n: dict, info: dict) -> None:
+    n["state"] = "resolved"
+    n["retired"] = {"reason": info.get("reason"), "at": info.get("at")}
+
+
+async def build_alerts(flagged: list[dict], st, reader) -> list[dict]:
+    """Layers 1+2 for the escalation feed. Cleanup only records a display-time
+    retirement in this app's own table: nothing is deleted, answered, resumed
+    or moved on the board, and a lookup failure retires nothing."""
+    retired = st.retired()
+    cards = {_card(r) for r in flagged if _card(r) and _run_key(r.get("id")) not in retired}
+    if cards:
+        try:
+            statuses = await reader.statuses(cards)
+        except Exception:  # noqa: BLE001 - cleanup must never break the feed
+            log.warning("card status lookup failed; nothing retired", exc_info=True)
+            statuses = {}
+        for key, card, reason in plan_alert_retirements(flagged, statuses, retired):
+            st.retire(key, card, reason)
+        retired = st.retired()
+    return group_alerts(flagged, retired)
+
+
+async def retire_cancelled_questions(notes: list[dict], base: str, token: str, st) -> list[dict]:
+    """Retire PENDING questions whose asking run is confirmed ``cancelled``
+    and whose session has no live run. A successful run (the session is
+    waiting for this very answer), an active sibling, a missing run or any
+    lookup error keeps the question. The platform row is left pending: this
+    never dismisses or answers it."""
+    retired = st.retired()
+    todo = [
+        n for n in notes
+        if n.get("kind") == "question" and n.get("state") == "open" and str(n.get("id", "")).startswith("hq:")
+    ]
+    for n in todo:
+        key = f"q:{n['id'][3:]}"
+        if key not in retired and await _confirmed_dead(base, token, n.get("context") or {}):
+            st.retire(key, (n.get("context") or {}).get("card"), "asking run was cancelled")
+    retired = st.retired()
+    for n in todo:
+        info = retired.get(f"q:{n['id'][3:]}")
+        if info:
+            _mark_retired(n, info)
+            n["status"], n["suggestions"] = "retired", []
+    return notes
+
+
+async def _confirmed_dead(base: str, token: str, ctx: dict) -> bool:
+    run_id, session = ctx.get("run"), ctx.get("session")
+    if not run_id:
+        return False
+    try:
+        async with httpx.AsyncClient() as client:
+            run = await ap_client.get_json(client, base, token, f"/api/runs/{run_id}")
+            if not isinstance(run, dict) or run.get("status") != "cancelled":
+                return False
+            if session:
+                sib = await ap_client.get_json(
+                    client, base, token, "/api/runs", session_id=session, limit=50
+                )
+                if not isinstance(sib, list) or any(
+                    (r.get("status") or "pending") not in _RUN_TERMINAL for r in sib
+                ):
+                    return False
+            return True
+    except (httpx.HTTPError, ap_client.APError):
+        return False

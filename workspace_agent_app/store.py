@@ -63,6 +63,7 @@ log = logging.getLogger("aw_apps.workspace_agent.store")
 SESSION_META = "app__workspace-agent__session_meta"
 APP_DISPATCH = "app__workspace-agent__app_dispatch"
 APP_QUEUE = "app__workspace-agent__app_queue"
+RETIRED = "app__workspace-agent__retired_notices"
 
 #: A message that fails to dispatch this many times is parked as ``failed``
 #: (visible and dismissable in the thread) instead of retrying forever.
@@ -119,6 +120,13 @@ _APP_QUEUE_COLUMNS = """
     error       TEXT
 """
 
+_RETIRED_COLUMNS = """
+    notice_key  TEXT PRIMARY KEY,
+    card        TEXT,
+    reason      TEXT NOT NULL,
+    retired_at  DOUBLE PRECISION NOT NULL
+"""
+
 _QUEUE_FIELDS = (
     "id",
     "session_id",
@@ -166,6 +174,8 @@ class Store:
 
     def __init__(self, db: Any | None) -> None:
         self.db = db
+        # Standalone/dev mode has no database: retirements then live in memory.
+        self._retired_mem: dict[str, dict] = {}
 
     def ensure_tables(self) -> None:
         """Create both tables, then bring an already-created one up to the
@@ -192,16 +202,44 @@ class Store:
         self.db.create(SESSION_META, _SESSION_META_COLUMNS)
         self.db.create(APP_DISPATCH, _APP_DISPATCH_COLUMNS)
         self.db.create(APP_QUEUE, _APP_QUEUE_COLUMNS)
+        self.db.create(RETIRED, _RETIRED_COLUMNS)
         for name, columns_sql in (
             (SESSION_META, _SESSION_META_COLUMNS),
             (APP_DISPATCH, _APP_DISPATCH_COLUMNS),
             (APP_QUEUE, _APP_QUEUE_COLUMNS),
+            (RETIRED, _RETIRED_COLUMNS),
         ):
             for line in columns_sql.strip().splitlines():
                 col = line.strip().rstrip(",")
                 if not col or "PRIMARY KEY" in col:
                     continue
                 self.db.execute(name, f"ALTER TABLE {{table}} ADD COLUMN IF NOT EXISTS {col}")
+
+    # ---- retired_notices ----------------------------------------------
+    # Display-only: a row hides one notice from Needs you and records why.
+    # Nothing upstream is touched (no dismissal, answer, resume or card move).
+
+    def retired(self) -> dict[str, dict]:
+        """``notice_key -> {card, reason, at}``. Keys: ``run:<id>`` (a flagged
+        run) and ``q:<id>`` (an agent question)."""
+        if self.db is None:
+            return dict(self._retired_mem)
+        rows = self.db.execute(RETIRED, "SELECT notice_key, card, reason, retired_at FROM {table}")
+        return {r[0]: {"card": r[1], "reason": r[2], "at": r[3]} for r in rows}
+
+    def retire(self, key: str, card: str | None, reason: str) -> None:
+        """Idempotent: the first reason and time win, so a repeated refresh
+        never rewrites history."""
+        now = time.time()
+        if self.db is None:
+            self._retired_mem.setdefault(key, {"card": card, "reason": reason, "at": now})
+            return
+        self.db.execute(
+            RETIRED,
+            "INSERT INTO {table} (notice_key, card, reason, retired_at) "
+            "VALUES (:k, :card, :reason, :at) ON CONFLICT (notice_key) DO NOTHING",
+            {"k": key, "card": card, "reason": reason, "at": now},
+        )
 
     # ---- session_meta -------------------------------------------------
 

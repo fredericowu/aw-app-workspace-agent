@@ -45,6 +45,7 @@ from pydantic import BaseModel
 from . import ap_client
 from . import notifications as notifications_mod
 from . import sessions as sessions_mod
+from .cards import CardStatusReader
 from .store import Store
 
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
@@ -95,6 +96,17 @@ def build_routes(
     app = FastAPI(title="workspace-agent")
     resolve = resolve_config or (lambda: ("", ""))
     st = store if store is not None else Store(None)
+    reader = CardStatusReader()
+
+    async def questions(base: str, token: str) -> dict:
+        out = await notifications_mod.build_questions(base, token)
+        out["notifications"] = await notifications_mod.retire_cancelled_questions(
+            out["notifications"], base, token, st
+        )
+        return out
+
+    async def escalations(rail: dict) -> list[dict]:
+        return await notifications_mod.build_alerts(rail.get("flagged_runs") or [], st, reader)
 
     def creds() -> tuple[str, str]:
         base, token = resolve()
@@ -144,9 +156,9 @@ def build_routes(
         data["stats"]["sessions_open"] = sum(1 for s in rail["sessions"] if s["state"] == "open")
         # Same reasoning for System: the bell/badge count has to be real on
         # first paint, not fill in a few seconds later.
-        notes = await guarded(notifications_mod.build_questions(base, token))
+        notes = await guarded(questions(base, token))
         data["notifications"] = sorted(
-            notes["notifications"] + _escalations(rail), key=lambda n: n["at"], reverse=True
+            notes["notifications"] + await escalations(rail), key=lambda n: n["at"], reverse=True
         )
         data["stats"]["needs_you"] = sum(
             1
@@ -165,7 +177,7 @@ def build_routes(
     @app.get("/api/notifications")
     async def notifications() -> dict:
         base, token = creds()
-        return await guarded(notifications_mod.build_questions(base, token))
+        return await guarded(questions(base, token))
 
     @app.post("/api/notifications/{note_id}/reply")
     async def notification_reply(note_id: str, body: Message, request: Request) -> dict:
@@ -221,7 +233,7 @@ def build_routes(
         """
         base, token = creds()
         rail = await guarded(sessions_mod.build_rail(base, token, st, full=full))
-        rail["escalations"] = _escalations(rail)
+        rail["escalations"] = await escalations(rail)
         rail.pop("flagged_runs", None)
         return rail
 
@@ -323,10 +335,6 @@ def build_routes(
         app.mount("/", StaticFiles(directory=FRONTEND_DIR, html=True), name="frontend")
 
     return app
-
-
-def _escalations(rail: dict) -> list[dict]:
-    return notifications_mod.escalations(rail.get("flagged_runs") or [])
 
 
 async def _agent_for(base: str, token: str, store: Store, session_id: str) -> str:
