@@ -25,6 +25,7 @@ reply route can tell a question from an alert without a second lookup.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from urllib.parse import quote
 
@@ -370,21 +371,46 @@ async def build_alerts(flagged: list[dict], st, reader) -> list[dict]:
     return group_alerts(flagged, retired)
 
 
+#: Cleanup is optional work: bounded in fan-out, concurrency and total time.
+QUESTION_CHECK_LIMIT = 20
+QUESTION_CHECK_CONCURRENCY = 4
+QUESTION_CHECK_BUDGET_S = 8.0
+QUESTION_CHECK_TIMEOUT_S = 4.0
+_q_cursor = [0]
+
+
 async def retire_cancelled_questions(notes: list[dict], base: str, token: str, st) -> list[dict]:
     """Retire PENDING questions whose asking run is confirmed ``cancelled``
     and whose session has no live run. A successful run (the session is
-    waiting for this very answer), an active sibling, a missing run or any
-    lookup error keeps the question. The platform row is left pending: this
-    never dismisses or answers it."""
+    waiting for this very answer), an active sibling, a missing run, any
+    lookup error or an exhausted time budget keeps the question. The platform
+    row is left pending: this never dismisses or answers it."""
     retired = st.retired()
     todo = [
         n for n in notes
         if n.get("kind") == "question" and n.get("state") == "open" and str(n.get("id", "")).startswith("hq:")
     ]
-    for n in todo:
-        key = f"q:{n['id'][3:]}"
-        if key not in retired and await _confirmed_dead(base, token, n.get("context") or {}):
-            st.retire(key, (n.get("context") or {}).get("card"), "asking run was cancelled")
+    pending = [n for n in todo if f"q:{n['id'][3:]}" not in retired]
+    # Rotate the bounded window across polls so older questions are reached.
+    start = _q_cursor[0] % len(pending) if pending else 0
+    check = (pending[start:] + pending[:start])[:QUESTION_CHECK_LIMIT]
+    _q_cursor[0] = start + len(check)
+    if check:
+        sem = asyncio.Semaphore(QUESTION_CHECK_CONCURRENCY)
+
+        async def one(client, n):
+            async with sem:
+                if await _confirmed_dead(client, base, token, n.get("context") or {}):
+                    st.retire(f"q:{n['id'][3:]}", (n.get("context") or {}).get("card"),
+                              "asking run was cancelled")
+
+        async with httpx.AsyncClient(timeout=QUESTION_CHECK_TIMEOUT_S) as client:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*(one(client, n) for n in check)), QUESTION_CHECK_BUDGET_S
+                )
+            except asyncio.TimeoutError:
+                log.warning("question cleanup budget exhausted; unresolved ones kept")
     retired = st.retired()
     for n in todo:
         info = retired.get(f"q:{n['id'][3:]}")
@@ -394,23 +420,22 @@ async def retire_cancelled_questions(notes: list[dict], base: str, token: str, s
     return notes
 
 
-async def _confirmed_dead(base: str, token: str, ctx: dict) -> bool:
+async def _confirmed_dead(client: httpx.AsyncClient, base: str, token: str, ctx: dict) -> bool:
     run_id, session = ctx.get("run"), ctx.get("session")
     if not run_id:
         return False
     try:
-        async with httpx.AsyncClient() as client:
-            run = await ap_client.get_json(client, base, token, f"/api/runs/{run_id}")
-            if not isinstance(run, dict) or run.get("status") != "cancelled":
+        run = await ap_client.get_json(client, base, token, f"/api/runs/{run_id}")
+        if not isinstance(run, dict) or run.get("status") != "cancelled":
+            return False
+        if session:
+            sib = await ap_client.get_json(
+                client, base, token, "/api/runs", session_id=session, limit=50
+            )
+            if not isinstance(sib, list) or any(
+                (r.get("status") or "pending") not in _RUN_TERMINAL for r in sib
+            ):
                 return False
-            if session:
-                sib = await ap_client.get_json(
-                    client, base, token, "/api/runs", session_id=session, limit=50
-                )
-                if not isinstance(sib, list) or any(
-                    (r.get("status") or "pending") not in _RUN_TERMINAL for r in sib
-                ):
-                    return False
-            return True
+        return True
     except (httpx.HTTPError, ap_client.APError):
         return False
